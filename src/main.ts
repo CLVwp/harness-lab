@@ -14,6 +14,7 @@ import { buildSystemPrompt } from './harness/prompt.ts';
 import { SessionStore } from './harness/session.ts';
 import { createDefaultTools, createToolRegistry } from './harness/tools/index.ts';
 import { createApprovalBridge, startRepl } from './cli/repl.ts';
+import { startTui } from './cli/tui.ts';
 import { createRenderer } from './cli/render.ts';
 
 const HELP = `harness-lab — agent de code minimal, en couches
@@ -40,6 +41,7 @@ Options:
   --yolo                            alias de --mode auto
   --no-session                      ne pas persister la session
   --show-reasoning                  afficher le bloc de reflexion
+  --no-tui                          REPL ligne a ligne au lieu de la TUI
   --no-color                        desactiver les couleurs
   -h, --help                        cette aide
 
@@ -74,6 +76,7 @@ async function main(): Promise<number> {
         'no-session': { type: 'boolean' },
         'show-reasoning': { type: 'boolean' },
         'no-color': { type: 'boolean' },
+        'no-tui': { type: 'boolean' },
         think: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -140,6 +143,10 @@ async function main(): Promise<number> {
 
   const approvalBridge = createApprovalBridge();
   const printMode = flags.print !== undefined || parsed.positionals.length > 0;
+  // La TUI n'a de sens que sur un vrai terminal : en pipe (`|`, CI, redirection)
+  // on garde le REPL ligne a ligne, qui fonctionne, lui.
+  const tui = !printMode && !flags['no-tui'] && process.stdin.isTTY === true && process.stdout.isTTY === true;
+  const logTarget: { sink: ((text: string) => void) | null } = { sink: null };
 
   const agent = createAgent({
     provider,
@@ -158,6 +165,7 @@ async function main(): Promise<number> {
     nonInteractive: printMode,
     session,
     tokenBudget: flags['token-budget'] ? Number(flags['token-budget']) : undefined,
+    log: (text: string) => (logTarget.sink ?? ((t: string) => process.stderr.write(t)))(text),
   });
 
   const prompt =
@@ -198,22 +206,38 @@ async function main(): Promise<number> {
     `session  : ${session ? session.id : '(non persistee)'}\n`,
   ].join('');
 
+  const commandCtx = {
+    tools,
+    session,
+    provider: cfg.providerId,
+    model: cfg.model,
+    contextBudget: cfg.contextBudget,
+    cwd: cfg.cwd,
+    sessionDir: cfg.sessionDir,
+    policy,
+  };
+
+  if (tui) {
+    await startTui({
+      agent,
+      approvalBridge,
+      banner: `${banner}\n`,
+      initialPrompt: prompt,
+      showReasoning: flags['show-reasoning'],
+      logTarget,
+      commandCtx,
+    });
+    if (session) process.stdout.write(`session: ${session.id}\n`);
+    return 0;
+  }
+
   await startRepl({
     agent,
     renderer,
     approvalBridge,
     banner: `\n${banner}\n`,
     initialPrompt: prompt,
-    commandCtx: {
-      tools,
-      session,
-      provider: cfg.providerId,
-      model: cfg.model,
-      contextBudget: cfg.contextBudget,
-      cwd: cfg.cwd,
-      sessionDir: cfg.sessionDir,
-      policy,
-    },
+    commandCtx,
   });
 
   return 0;

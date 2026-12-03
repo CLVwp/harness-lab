@@ -64,6 +64,8 @@ export type AgentOptions = {
   approve?: Approver;
   nonInteractive?: boolean;
   session?: SessionStore;
+  /** Ou ecrire les diagnostics (retry...). Defaut : stderr, la TUI passe son transcript. */
+  log?: (text: string) => void;
   toolTimeoutMs?: number;
   maxOutputChars?: number;
 };
@@ -84,6 +86,7 @@ export function createAgent(opts: AgentOptions): Agent {
   const maxSteps = Math.max(1, opts.maxSteps ?? 20);
   const toolTimeoutMs = opts.toolTimeoutMs ?? 120_000;
   const maxOutputChars = opts.maxOutputChars ?? 30_000;
+  const log = opts.log ?? ((text: string) => process.stderr.write(text));
   const contextBudget = Math.max(1000, opts.contextBudget ?? 24_000);
   const reserveOutput = Math.max(256, opts.reserveOutput ?? 2_000);
   let lastText = '';
@@ -159,7 +162,7 @@ export function createAgent(opts: AgentOptions): Agent {
             signal,
             onRetry: ({ attempt, delayMs, error }) => {
               const detail = error instanceof ProviderError ? error.kind : String(error);
-              process.stderr.write(`\n[retry ${attempt}] ${detail}, nouvelle tentative dans ${delayMs} ms\n`);
+              log(`\n[retry ${attempt}] ${detail}, nouvelle tentative dans ${delayMs} ms\n`);
             },
           },
         );

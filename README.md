@@ -15,7 +15,7 @@ node demos/05-boucle.ts
 
 Un provider `mock` scripte un scénario : vous voyez la boucle complète
 (appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
-les 81 tests reproductibles.
+les 98 tests reproductibles.
 
 ## Démarrage avec un vrai modèle
 
@@ -59,8 +59,9 @@ on ne peut pas gérer le contexte avant de savoir streamer.
 | 6 | Robustesse (retry, classification, timeout, abort) | `errors.ts`, `retry.ts` | `07` | `docs/06-robustesse.md` |
 | 7 | Sessions + budget | `session.ts`, `budget.ts` | `08` | `docs/07-sessions.md` |
 | 8 | Permissions | `permissions.ts` | — | `docs/08-permissions.md` |
-| 9 | CLI / REPL / rendu | `src/cli/` | — | `docs/09-cli.md` |
-| 10 | Suite : ce qui manque pour un vrai produit | — | — | `docs/10-comparaison.md` |
+| 9 | CLI / REPL / rendu | `src/cli/render.ts`, `repl.ts` | — | `docs/09-cli.md` |
+| 10 | TUI (clavier, souris, palette, barre d'etat) | `src/cli/screen.ts`, `tui-model.ts`, `tui.ts`, `ansi.ts` | — | `docs/12-tui.md` |
+| 11 | Suite : ce qui manque pour un vrai produit | — | — | `docs/10-comparaison.md` |
 
 Exercices par couche : `docs/11-exercices.md`.
 
@@ -86,11 +87,11 @@ src/
     args.ts        # reparation du JSON des tool calls
     validate.ts    # validation des arguments contre le schema
     tools/         # read/write/edit/delete/list/glob/grep/bash
-  cli/             # couche 9 : rendu, slash commands, REPL
+  cli/             # couches 9-10 : rendu, slash commands, REPL, TUI
   config.ts        # env + flags -> config resolue
   main.ts          # assemblage
 demos/             # une demo par couche, executable seule
-tests/             # node:test (81 tests, mock provider)
+tests/             # node:test (98 tests, mock provider)
 docs/              # un chapitre par couche
 ```
 
@@ -99,7 +100,7 @@ docs/              # un chapitre par couche
 ```bash
 npm start                 # REPL interactif
 npm run print -- "..."    # mode non interactif
-npm test                  # 81 tests, hors ligne
+npm test                  # 98 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
@@ -115,6 +116,32 @@ La ligne de prompt tient l'etat sous les yeux, et `/mode` le change a chaud :
 ```
 [ollama/qwen3.5:9b-q8_0 · ~2100/3200 tok · default] ›
 ```
+
+## La TUI
+
+Sur un vrai terminal, `npm start` ouvre une TUI (ecran alternatif) : transcript
+defilant, palette de commandes au `/`, et une barre d'etat qui ne bouge pas.
+
+```
+●● bash(command: mkdir test)
+  ✓ code de sortie: 0 [3431 ms]
+  /context   etat du contexte, du budget et des permissions
+  /compact   resume les vieux tours via le modele
+› /co
+default · ollama/qwen3.5:9b · contexte ~2100/3200 ██░░░░ · session 3f2a1c
+```
+
+| Geste | Effet |
+|---|---|
+| `↑` `↓` | palette si ouverte, sinon historique |
+| `Tab` | complete la commande selectionnee |
+| clic sur une commande | la selectionne et l'execute |
+| molette, `PageUp`/`PageDown` | defile le transcript |
+| `Ctrl+C` | interrompt la generation (ou quitte) |
+| `Ctrl+L` | efface le transcript |
+
+En pipe (CI, `| cat`, redirection), on retombe sur le REPL ligne a ligne ;
+`--no-tui` force ce repli. Detail de la couche : `docs/12-tui.md`.
 
 ## Deux pièges qui font perdre des heures
 

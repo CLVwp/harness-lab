@@ -76,12 +76,24 @@ Les tests existants sont là pour vous dire si vous avez cassé un invariant.
     C'est l'amélioration d'UX qui rapporte le plus.
 20. Rendez `-p` utilisable en pipe : `echo "explique ce fichier" | node src/main.ts -p -`.
 
-## Couche 10 — la suite
+## Couche 10 — la TUI
 
-21. Implémentez un outil `task(prompt)` : sous-agent avec contexte vide et budget
+21. Ajoutez le cycle de mode au clavier (`Shift+Tab` parcourt default → accept →
+    auto → read-only). Il faut lire les keypress bruts, pas les lignes : c'est
+    l'exercice qui fait comprendre pourquoi un TUI n'utilise pas `readline`.
+22. Affichez dans la palette les commandes **récemment utilisées** en tête de
+    liste. Mesurez : est-ce que ça change vraiment votre façon de taper ?
+23. Rendez le transcript sélectionnable : clic + glisser copie le texte d'une
+    ligne (indice : il faut sortir du mode brut le temps de la sélection).
+24. Faites survivre la TUI à un `SIGWINCH` pendant une génération, puis à un
+    `Ctrl+Z`. Vous allez découvrir tout ce que `readline` faisait pour vous.
+
+## Couche 11 — la suite
+
+25. Implémentez un outil `task(prompt)` : sous-agent avec contexte vide et budget
     partagé. Mesurez sur une tâche d'exploration de 20 fichiers : tokens
     consommés avec et sans.
-22. Écrivez 10 tâches d'éval exécutables et un `npm run eval` qui affiche taux de
+26. Écrivez 10 tâches d'éval exécutables et un `npm run eval` qui affiche taux de
     réussite, itérations moyennes et tokens totaux.
 
 ## Le test qui vaut tout le reste

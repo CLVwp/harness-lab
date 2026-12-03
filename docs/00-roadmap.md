@@ -37,7 +37,8 @@ boucle tourne longtemps, sur un réseau imparfait, avec une mémoire limitée.
 | 7 | Sessions | Comment reprendre demain le travail d'aujourd'hui ? |
 | 8 | Permissions | Comment ose-t-on laisser ça écrire sur un disque ? |
 | 9 | CLI | Comment rendre tout ça utilisable à la main ? |
-| 10 | Suite | Que manque-t-il pour un outil de production ? |
+| 10 | TUI | Comment garder l'état sous les yeux et piloter clavier/souris ? |
+| 11 | Suite | Que manque-t-il pour un outil de production ? |
 
 Cet ordre n'est pas arbitraire : chaque couche **suppose** la précédente
 vérifiée. Gérer le contexte avant de savoir streamer, c'est déboguer deux

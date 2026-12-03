@@ -1,5 +1,9 @@
 # 09 — Le CLI
 
+> L'interface interactive a deux étages : le REPL ligne à ligne décrit ici, et
+> la TUI (écran alternatif, palette, souris) décrite dans `docs/12-tui.md`.
+> `--no-tui` force le REPL.
+
 ```bash
 npm start
 ```
