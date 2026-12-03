@@ -1,0 +1,25 @@
+{
+  "name": "harness-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Apprendre a construire un harness d'agent de code autour d'un provider d'inference",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "agent": "node src/main.ts",
+    "print": "node src/main.ts -p",
+    "test": "node --test tests/",
+    "demo:1": "node demos/01-http-brut.ts",
+    "demo:2": "node demos/02-openai-sse.ts",
+    "demo:3": "node demos/03-provider-normalise.ts",
+    "demo:4": "node demos/04-tools.ts",
+    "demo:5": "node demos/05-boucle.ts",
+    "demo:6": "node demos/06-contexte.ts",
+    "demo:7": "node demos/07-retry.ts",
+    "demo:8": "node demos/08-session.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}

@@ -1,0 +1,123 @@
+# harness-lab
+
+Un harness d'agent de code, construit **par couches**, pour comprendre ce qu'il y a
+vraiment dans Vibe / Claude Code / opencode : parler à un provider d'inférence,
+normaliser son flux, lui donner des outils, boucler, tenir le contexte, survivre
+aux erreurs, persister, et demander la permission avant d'écrire.
+
+Aucune dépendance npm. Node 22.18+ suffit (types TypeScript exécutés nativement).
+
+## Démarrage immédiat (hors ligne, sans modèle)
+
+```bash
+node demos/05-boucle.ts
+```
+
+Un provider `mock` scripte un scénario : vous voyez la boucle complète
+(appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
+les 67 tests reproductibles.
+
+## Démarrage avec un vrai modèle
+
+Avec Ollama (local, gratuit) :
+
+```bash
+ollama serve                     # si pas déjà lancé
+ollama pull qwen2.5:7b           # un modèle "tools" (voir `ollama show <model>`)
+cp .env.example .env             # puis adapter HARNESS_MODEL
+npm start
+```
+
+Avec un endpoint compatible OpenAI (Mistral, vLLM, Groq, OpenAI, Ollama `/v1`) :
+
+```bash
+node src/main.ts \
+  --provider openai \
+  --base-url http://localhost:11434/v1 \
+  --api-key ollama \
+  --model qwen2.5:7b
+```
+
+Mode non interactif (comme `claude -p`) :
+
+```bash
+node src/main.ts -p "ajoute une fonction mul dans src/calc.py et vérifie" --yolo
+```
+
+## Le parcours d'apprentissage
+
+Chaque couche = un module + une démo exécutable + un chapitre. L'ordre compte :
+on ne peut pas gérer le contexte avant de savoir streamer.
+
+| # | Couche | Code | Démo | Chapitre |
+|---|--------|------|------|----------|
+| 1 | Protocole provider (NDJSON / SSE) | `src/core/providers/` | `01`, `02` | `docs/01-protocole.md` |
+| 2 | Normalisation du flux | `src/core/types.ts`, `accumulate.ts` | `03` | `docs/02-normalisation.md` |
+| 3 | Outils (schémas, exécution, bornage) | `src/harness/tools/` | `04` | `docs/03-outils.md` |
+| 4 | Boucle agent | `src/harness/agent.ts` | `05` | `docs/04-boucle.md` |
+| 5 | Contexte (tokens, troncature, compaction) | `context.ts`, `tokens.ts`, `compaction.ts` | `06` | `docs/05-contexte.md` |
+| 6 | Robustesse (retry, classification, timeout, abort) | `errors.ts`, `retry.ts` | `07` | `docs/06-robustesse.md` |
+| 7 | Sessions + budget | `session.ts`, `budget.ts` | `08` | `docs/07-sessions.md` |
+| 8 | Permissions | `permissions.ts` | — | `docs/08-permissions.md` |
+| 9 | CLI / REPL / rendu | `src/cli/` | — | `docs/09-cli.md` |
+| 10 | Suite : ce qui manque pour un vrai produit | — | — | `docs/10-comparaison.md` |
+
+Exercices par couche : `docs/11-exercices.md`.
+
+## Carte du dépôt
+
+```
+src/
+  core/            # couches 1-2 : protocole et vocabulaire interne
+    types.ts       # Message, ToolCall, ProviderEvent, Provider  <- le contrat
+    errors.ts      # classification des erreurs
+    accumulate.ts  # reassemblage des tool calls en streaming
+    providers/     # ollama.ts, openai.ts, mock.ts
+  harness/         # couches 3-8 : le harness proprement dit
+    agent.ts       # la boucle
+    context.ts     # troncature par 3 passes
+    compaction.ts  # resume LLM des vieux tours
+    tokens.ts      # estimation + calibration
+    retry.ts       # backoff + jitter, streaming non rejouable
+    session.ts     # persistance JSONL
+    budget.ts      # plafond de tokens
+    permissions.ts # allow / ask / deny + escalation
+    prompt.ts      # prompt systeme + AGENTS.md
+    args.ts        # reparation du JSON des tool calls
+    validate.ts    # validation des arguments contre le schema
+    tools/         # read/write/edit/delete/list/glob/grep/bash
+  cli/             # couche 9 : rendu, slash commands, REPL
+  config.ts        # env + flags -> config resolue
+  main.ts          # assemblage
+demos/             # une demo par couche, executable seule
+tests/             # node:test (67 tests, mock provider)
+docs/              # un chapitre par couche
+```
+
+## Commandes
+
+```bash
+npm start                 # REPL interactif
+npm run print -- "..."    # mode non interactif
+npm test                  # 67 tests, hors ligne
+npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
+```
+
+Dans le REPL : `/help`, `/tools`, `/context`, `/compact`, `/clear`, `/exit`.
+Ctrl+C interrompt une génération sans tuer le processus.
+
+Options utiles : `--read-only`, `--yolo`, `--max-steps`, `--context-budget`,
+`--token-budget`, `--resume <id>`, `--no-session`, `--show-reasoning`.
+
+## Deux pièges qui font perdre des heures
+
+**1. La fenêtre de contexte annoncée n'est pas la fenêtre utilisée.**
+Ollama démarre à `num_ctx=4096` par défaut, même si le modèle sait faire 32k ou
+plus. Vérifiez `ollama ps` (colonne `CONTEXT`) et gardez
+`HARNESS_CONTEXT_BUDGET` **sous** cette valeur, sinon le provider renverra une
+erreur de contexte que la troncature ne peut pas anticiper.
+
+**2. Un modèle qui « répond » n'est pas un modèle qui fonctionne.**
+Un GGUF mal quantifié peut produire deux tokens puis s'arrêter. Si les réponses
+sont absurdes, testez le provider en direct (`curl`), puis `demos/01-http-brut.ts`,
+avant de suspecter le harness.

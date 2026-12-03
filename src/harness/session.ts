@@ -1,0 +1,156 @@
+/**
+ * COUCHE 8 — Sessions persistees (JSONL append-only).
+ *
+ * Append-only parce que c'est le seul format qui survit a un crash au milieu
+ * d'un tour : on relit ce qui a ete ecrit, et on ignore la derniere ligne
+ * eventuellement incomplete. Une session = un fichier, un evenement = une ligne.
+ *
+ * La compaction est le seul cas qui reecrit le fichier (via un fichier temporaire
+ * puis rename) : c'est atomique, donc pas de session a moitie ecrasee.
+ */
+
+import { appendFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Message, Usage } from '../core/types.ts';
+
+export type SessionMeta = {
+  id: string;
+  createdAt: string;
+  cwd: string;
+  provider: string;
+  model: string;
+};
+
+type Record0 =
+  | ({ t: 'meta' } & SessionMeta)
+  | { t: 'message'; m: Message }
+  | { t: 'usage'; input: number; output: number }
+  | { t: 'note'; text: string };
+
+export class SessionStore {
+  readonly id: string;
+  readonly meta: SessionMeta;
+  readonly file: string;
+  readonly messages: Message[] = [];
+  usage: Usage = { inputTokens: 0, outputTokens: 0 };
+  notes: string[] = [];
+
+  private constructor(meta: SessionMeta, file: string) {
+    this.meta = meta;
+    this.id = meta.id;
+    this.file = file;
+  }
+
+  static async create(dir: string, meta: Omit<SessionMeta, 'id' | 'createdAt'> & { id?: string }): Promise<SessionStore> {
+    await mkdir(dir, { recursive: true });
+    const id = meta.id ?? newSessionId();
+    const full: SessionMeta = { ...meta, id, createdAt: new Date().toISOString() };
+    const store = new SessionStore(full, join(dir, `${id}.jsonl`));
+    await appendFile(store.file, `${JSON.stringify({ t: 'meta', ...full })}\n`, 'utf8');
+    return store;
+  }
+
+  static async open(dir: string, id: string): Promise<SessionStore> {
+    const file = join(dir, `${id}.jsonl`);
+    const text = await readFile(file, 'utf8');
+    const lines = text.split('\n').filter((l) => l.trim());
+    let meta: SessionMeta | undefined;
+    const store = new SessionStore(
+      { id, createdAt: new Date().toISOString(), cwd: process.cwd(), provider: '?', model: '?' },
+      file,
+    );
+
+    for (const line of lines) {
+      let record: Record0;
+      try {
+        record = JSON.parse(line) as Record0;
+      } catch {
+        continue; // ligne partielle (crash) : on saute
+      }
+      if (record.t === 'meta') {
+        meta = {
+          id: record.id,
+          createdAt: record.createdAt,
+          cwd: record.cwd,
+          provider: record.provider,
+          model: record.model,
+        };
+      } else if (record.t === 'message') {
+        store.messages.push(record.m);
+      } else if (record.t === 'usage') {
+        store.usage = {
+          inputTokens: store.usage.inputTokens + record.input,
+          outputTokens: store.usage.outputTokens + record.output,
+        };
+      } else if (record.t === 'note') {
+        store.notes.push(record.text);
+      }
+    }
+
+    if (meta) Object.assign(store.meta, meta);
+    return store;
+  }
+
+  static async list(dir: string): Promise<SessionMeta[]> {
+    let files: string[] = [];
+    try {
+      files = await readdir(dir);
+    } catch {
+      return [];
+    }
+    const metas: SessionMeta[] = [];
+    for (const file of files.filter((f) => f.endsWith('.jsonl'))) {
+      try {
+        const head = (await readFile(join(dir, file), 'utf8')).split('\n')[0];
+        const record = JSON.parse(head) as Record0;
+        if (record.t === 'meta') {
+          metas.push({ id: record.id, createdAt: record.createdAt, cwd: record.cwd, provider: record.provider, model: record.model });
+        }
+      } catch {
+        // session illisible : ignoree
+      }
+    }
+    return metas.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  private async append(record: Record0): Promise<void> {
+    await appendFile(this.file, `${JSON.stringify(record)}\n`, 'utf8');
+  }
+
+  async appendMessage(message: Message): Promise<void> {
+    this.messages.push(message);
+    await this.append({ t: 'message', m: message });
+  }
+
+  async recordUsage(usage: Usage): Promise<void> {
+    this.usage = {
+      inputTokens: this.usage.inputTokens + usage.inputTokens,
+      outputTokens: this.usage.outputTokens + usage.outputTokens,
+    };
+    await this.append({ t: 'usage', input: usage.inputTokens, output: usage.outputTokens });
+  }
+
+  async addNote(text: string): Promise<void> {
+    this.notes.push(text);
+    await this.append({ t: 'note', text });
+  }
+
+  /** Reecrit la session apres compaction : nouveau transcript, meme identite. */
+  async rewrite(messages: Message[]): Promise<void> {
+    this.messages.length = 0;
+    this.messages.push(...messages);
+    const lines: string[] = [JSON.stringify({ t: 'meta', ...this.meta })];
+    for (const message of messages) lines.push(JSON.stringify({ t: 'message', m: message }));
+    lines.push(JSON.stringify({ t: 'usage', input: this.usage.inputTokens, output: this.usage.outputTokens }));
+    const tmp = `${this.file}.tmp`;
+    await writeFile(tmp, `${lines.join('\n')}\n`, 'utf8');
+    await rename(tmp, this.file);
+  }
+}
+
+export function newSessionId(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `${stamp}-${rand}`;
+}
