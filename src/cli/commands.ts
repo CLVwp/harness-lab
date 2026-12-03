@@ -15,6 +15,7 @@ import {
   type PermissionPolicy,
 } from '../harness/permissions.ts';
 import { estimateConversationTokens } from '../harness/tokens.ts';
+import { loadPlatform } from '../harness/platform.ts';
 import type { Tool } from '../harness/tools/types.ts';
 import { SessionStore } from '../harness/session.ts';
 
@@ -95,6 +96,7 @@ export const COMMANDS: Record<string, Handler> = {
           `contexte      : ~${tokens} tokens (budget ${ctx.contextBudget})`,
           `budget session: ${ctx.agent.budget.summary()}`,
           `provider      : ${ctx.provider} / ${ctx.model}`,
+          `shell         : ${loadPlatform(ctx.cwd).shell}`,
           `permissions   : ${ctx.policy.mode} — ${MODE_INFO[ctx.policy.mode]}`,
           `session       : ${ctx.session ? ctx.session.id : '(non persistee)'}`,
         ].join('\n'),

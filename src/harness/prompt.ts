@@ -12,6 +12,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadPlatform, platformSection } from './platform.ts';
 import type { Tool } from './tools/types.ts';
 
 export type SystemPromptOptions = {
@@ -38,10 +39,15 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
   const readOnly = opts.tools.filter((t) => t.readOnly).map((t) => t.name);
   const mutating = opts.tools.filter((t) => !t.readOnly).map((t) => t.name);
   const agents = loadAgentsMd(opts.cwd);
+  // L'environnement vient tot, une seule fois : c'est ce qui evite que le
+  // modele decouvre a ses frais qu'il n'y a pas de `ls` sur cette machine.
+  const platform = platformSection(loadPlatform(opts.cwd));
 
   const parts = [
-    `Tu es un agent de code dans un terminal. Tu travailles dans: ${opts.cwd}`,
-    `Plateforme: ${process.platform}. Provider: ${opts.provider} (${opts.model}).`,
+    'Tu es un agent de code dans un terminal.',
+    `Provider: ${opts.provider} (${opts.model}).`,
+    '',
+    platform,
     '',
     '## Outils',
     `Lecture seule: ${readOnly.join(', ') || '(aucun)'}`,

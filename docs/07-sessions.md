@@ -28,11 +28,38 @@ Pourquoi append-only :
 ## Ce qu'on ne stocke pas
 
 Le **prompt système**. Il est reconstruit à chaque démarrage depuis
-`harness/prompt.ts` + `AGENTS.md` du dépôt.
+`harness/prompt.ts` + `AGENTS.md` du dépôt + l'environnement détecté.
 
 Conséquence : améliorer le prompt n'invalide pas les anciennes sessions. C'est
 un choix explicite, et il faut le connaître avant d'écrire un prompt qui contient
 des données propres à une session.
+
+## L'environnement, détecté une fois et mis en cache
+
+Un modèle qui ne sait pas dans quel shell il parle écrit `ls` sur Windows,
+lit « commande inconnue », puis improvise : trois tours perdus pour une
+information que le harness avait sous la main.
+
+`src/harness/platform.ts` produit donc un bloc `## Environnement` (OS, shell
+réellement utilisé par `bash`, **commandes réellement trouvées dans le `PATH`**,
+builtins du shell, Node, cwd) injecté en tête du prompt système. Il n'est jamais
+tronqué ni compacté : la boucle et la compaction ne touchent qu'aux messages qui
+suivent.
+
+Pourquoi sonder au lieu d'affirmer : sur Windows, `ls` n'existe pas... sauf que
+Git for Windows l'installe dans le `PATH`. Une phrase codée en dur serait donc
+fausse sur la moitié des machines. `where ls cat grep ...` (ou `command -v`)
+répond en une invocation, et si la sonde échoue on ne dit rien : un faux
+négatif coûte plus cher que le silence.
+
+Ce qui coûte un processus est mis en cache : `.harness/platform.json` est relu
+tel quel tant que l'OS, le shell, l'archi, Node et le cwd n'ont pas changé. Poser
+`HARNESS_SHELL=bash` plus tard invalide le cache — sinon on continuerait à
+décrire un shell qui n'est plus utilisé.
+
+```bash
+cat .harness/platform.json   # ce que le modèle a lu au démarrage
+```
 
 ## Reprendre (`--resume`)
 

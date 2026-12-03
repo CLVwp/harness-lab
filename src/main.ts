@@ -10,6 +10,7 @@ import type { Message } from './core/types.ts';
 import { loadDotEnv, resolveConfig, buildProvider } from './config.ts';
 import { createAgent, type AgentStopReason } from './harness/agent.ts';
 import { createPolicy, MODE_INFO, normalizeMode } from './harness/permissions.ts';
+import { loadPlatform } from './harness/platform.ts';
 import { buildSystemPrompt } from './harness/prompt.ts';
 import { SessionStore } from './harness/session.ts';
 import { createDefaultTools, createToolRegistry } from './harness/tools/index.ts';
@@ -197,8 +198,10 @@ async function main(): Promise<number> {
     showReasoning: flags['show-reasoning'],
   });
 
+  const env = loadPlatform(cfg.cwd);
   const banner = [
     `provider : ${cfg.providerId} (${cfg.model})\n`,
+    `shell    : ${env.shell}\n`,
     `cwd      : ${cfg.cwd}\n`,
     `outils   : ${registry.names().join(', ')}\n`,
     `permis.  : ${policy.mode} — ${MODE_INFO[policy.mode]}\n`,

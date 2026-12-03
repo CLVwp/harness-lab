@@ -22,7 +22,7 @@ démonstration de la fonctionnalité.
 ## Vérifications obligatoires
 
 ```bash
-npm test          # 98 tests, hors ligne, provider mock
+npm test          # 104 tests, hors ligne, provider mock
 npm run demo:5    # la boucle sans réseau
 ```
 

@@ -15,7 +15,7 @@ node demos/05-boucle.ts
 
 Un provider `mock` scripte un scénario : vous voyez la boucle complète
 (appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
-les 98 tests reproductibles.
+les 104 tests reproductibles.
 
 ## Démarrage avec un vrai modèle
 
@@ -82,6 +82,7 @@ src/
     retry.ts       # backoff + jitter, streaming non rejouable
     session.ts     # persistance JSONL
     budget.ts      # plafond de tokens
+    platform.ts    # OS + shell utilises par bash, detectes une fois (cache)
     permissions.ts # allow / ask / deny + escalation
     prompt.ts      # prompt systeme + AGENTS.md
     args.ts        # reparation du JSON des tool calls
@@ -91,7 +92,7 @@ src/
   config.ts        # env + flags -> config resolue
   main.ts          # assemblage
 demos/             # une demo par couche, executable seule
-tests/             # node:test (98 tests, mock provider)
+tests/             # node:test (104 tests, mock provider)
 docs/              # un chapitre par couche
 ```
 
@@ -100,7 +101,7 @@ docs/              # un chapitre par couche
 ```bash
 npm start                 # REPL interactif
 npm run print -- "..."    # mode non interactif
-npm test                  # 98 tests, hors ligne
+npm test                  # 104 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
@@ -143,7 +144,7 @@ default · ollama/qwen3.5:9b · contexte ~2100/3200 ██░░░░ · sessio
 En pipe (CI, `| cat`, redirection), on retombe sur le REPL ligne a ligne ;
 `--no-tui` force ce repli. Detail de la couche : `docs/12-tui.md`.
 
-## Deux pièges qui font perdre des heures
+## Trois pièges qui font perdre des heures
 
 **1. La fenêtre de contexte annoncée n'est pas la fenêtre utilisée.**
 Ollama démarre à `num_ctx=4096` par défaut, même si le modèle sait faire 32k ou
@@ -151,7 +152,17 @@ plus. Vérifiez `ollama ps` (colonne `CONTEXT`) et gardez
 `HARNESS_CONTEXT_BUDGET` **sous** cette valeur, sinon le provider renverra une
 erreur de contexte que la troncature ne peut pas anticiper.
 
-**2. Un modèle qui « répond » n'est pas un modèle qui fonctionne.**
+**2. Le modèle ne sait pas dans quel shell il parle.**
+Sur Windows, `bash` exécute `cmd.exe` : `ls` peut être inconnu. Et il peut très
+bien exister quand même — Git for Windows met `ls`, `find` et `wc` dans le
+`PATH`. Deviner est donc perdu d'avance : `src/harness/platform.ts` **sonde**
+une fois les commandes présentes (`where` / `command -v`), les met en cache
+dans `.harness/platform.json` avec l'OS et le shell réels, et écrit le tout en
+tête du prompt système. Le cache est invalidé si l'OS, le shell, l'archi ou
+Node changent (poser `HARNESS_SHELL=bash` plus tard reprend les bons conseils).
+Si la sonde échoue, le bloc se tait au lieu d'affirmer un faux négatif.
+
+**3. Un modèle qui « répond » n'est pas un modèle qui fonctionne.**
 Un GGUF mal quantifié peut produire deux tokens puis s'arrêter. Si les réponses
 sont absurdes, testez le provider en direct (`curl`), puis `demos/01-http-brut.ts`,
 avant de suspecter le harness.
