@@ -6,6 +6,7 @@
  */
 
 import type { Agent } from '../harness/agent.ts';
+import { splitSegments } from '../harness/context.ts';
 import { estimateConversationTokens } from '../harness/tokens.ts';
 import type { Tool } from '../harness/tools/types.ts';
 import { SessionStore } from '../harness/session.ts';
@@ -74,7 +75,14 @@ export const COMMANDS: Record<string, Handler> = {
     description: 'resume les vieux tours via le modele (libere du contexte)',
     run: async (_arg, ctx) => {
       const result = await ctx.agent.compact();
-      if (!result) return { render: 'rien a compacter (historique court)' };
+      if (!result) {
+        const segments = splitSegments(ctx.agent.messages).segments.length;
+        return {
+          render:
+            `rien a compacter : ${segments} segment(s) seulement, et la compaction ` +
+            'garde les 2 derniers tours bruts (il en faut donc 3+).',
+        };
+      }
       return {
         render: `compaction: ${result.before} -> ${result.after} tokens (${result.summarizedSegments} segment(s) resumes)`,
       };

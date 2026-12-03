@@ -60,9 +60,31 @@ test('rewrite remplace le transcript sans changer l identite', async () => {
 
   const reopened = await SessionStore.open(dir, session.id);
   assert.equal(reopened.id, session.id);
+  // Le transcript est bien remplace (les anciens tours ont disparu), et le
+  // prompt systeme est filtre : il se reconstruit au demarrage.
   assert.deepEqual(
     reopened.messages.map((m) => m.content),
-    ['sys', 'resume'],
+    ['resume'],
+  );
+});
+
+test('rewrite ne stocke jamais le prompt systeme (sinon doublon au --resume)', async () => {
+  const dir = await tempDir();
+  const session = await SessionStore.create(dir, { cwd: dir, provider: 'mock', model: 'm' });
+  await session.rewrite([
+    { role: 'system', content: 'SYSTEME' },
+    { role: 'user', content: 'resume de la conversation' },
+    { role: 'assistant', content: 'ok' },
+  ]);
+
+  const raw = await readFile(session.file, 'utf8');
+  assert.ok(!raw.includes('SYSTEME'), 'le prompt systeme ne doit pas etre ecrit');
+
+  const reopened = await SessionStore.open(dir, session.id);
+  assert.equal(reopened.messages.filter((m) => m.role === 'system').length, 0);
+  assert.deepEqual(
+    reopened.messages.map((m) => m.role),
+    ['user', 'assistant'],
   );
 });
 

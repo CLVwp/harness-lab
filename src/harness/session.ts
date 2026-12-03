@@ -135,12 +135,19 @@ export class SessionStore {
     await this.append({ t: 'note', text });
   }
 
-  /** Reecrit la session apres compaction : nouveau transcript, meme identite. */
+  /**
+   * Reecrit la session apres compaction : nouveau transcript, meme identite.
+   *
+   * Le prompt systeme n'est JAMAIS ecrit (meme regle que `appendMessage`) : il
+   * est reconstruit au demarrage par `prompt.ts`. Sans ce filtre, une session
+   * compactee rejouerait un second message `system` a la reprise.
+   */
   async rewrite(messages: Message[]): Promise<void> {
+    const stored = messages.filter((m) => m.role !== 'system');
     this.messages.length = 0;
-    this.messages.push(...messages);
+    this.messages.push(...stored);
     const lines: string[] = [JSON.stringify({ t: 'meta', ...this.meta })];
-    for (const message of messages) lines.push(JSON.stringify({ t: 'message', m: message }));
+    for (const message of stored) lines.push(JSON.stringify({ t: 'message', m: message }));
     lines.push(JSON.stringify({ t: 'usage', input: this.usage.inputTokens, output: this.usage.outputTokens }));
     const tmp = `${this.file}.tmp`;
     await writeFile(tmp, `${lines.join('\n')}\n`, 'utf8');
