@@ -15,7 +15,7 @@ node demos/05-boucle.ts
 
 Un provider `mock` scripte un scénario : vous voyez la boucle complète
 (appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
-les 104 tests reproductibles.
+les 108 tests reproductibles.
 
 ## Démarrage avec un vrai modèle
 
@@ -92,7 +92,7 @@ src/
   config.ts        # env + flags -> config resolue
   main.ts          # assemblage
 demos/             # une demo par couche, executable seule
-tests/             # node:test (104 tests, mock provider)
+tests/             # node:test (108 tests, mock provider)
 docs/              # un chapitre par couche
 ```
 
@@ -101,7 +101,7 @@ docs/              # un chapitre par couche
 ```bash
 npm start                 # REPL interactif
 npm run print -- "..."    # mode non interactif
-npm test                  # 104 tests, hors ligne
+npm test                  # 108 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
@@ -153,14 +153,17 @@ plus. Vérifiez `ollama ps` (colonne `CONTEXT`) et gardez
 erreur de contexte que la troncature ne peut pas anticiper.
 
 **2. Le modèle ne sait pas dans quel shell il parle.**
-Sur Windows, `bash` exécute `cmd.exe` : `ls` peut être inconnu. Et il peut très
-bien exister quand même — Git for Windows met `ls`, `find` et `wc` dans le
-`PATH`. Deviner est donc perdu d'avance : `src/harness/platform.ts` **sonde**
-une fois les commandes présentes (`where` / `command -v`), les met en cache
-dans `.harness/platform.json` avec l'OS et le shell réels, et écrit le tout en
-tête du prompt système. Le cache est invalidé si l'OS, le shell, l'archi ou
-Node changent (poser `HARNESS_SHELL=bash` plus tard reprend les bons conseils).
-Si la sonde échoue, le bloc se tait au lieu d'affirmer un faux négatif.
+Sur Windows, `bash` exécute `cmd.exe` : `ls` peut être inconnu... ou très bien
+exister, puisque Git for Windows l'installe dans le `PATH`. Sur macOS, ce n'est
+pas l'absence qui piège mais la différence BSD/GNU (`sed -i` exige une
+extension, `grep -P` n'existe pas). Deviner est donc perdu d'avance :
+`src/harness/platform.ts` **sonde** une fois les commandes réellement présentes
+(`where` / `command -v`), les met en cache dans `.harness/platform.json` avec
+l'OS et le shell réels, et écrit le tout en tête du prompt système — plus le
+gestionnaire de paquets de la machine (`brew`, `apt-get`, `dnf`, `pacman`,
+`apk`, `winget`, `choco`, `scoop`). Le cache est invalidé si l'OS, le shell,
+l'archi ou Node changent. Si la sonde échoue, le bloc se tait au lieu
+d'affirmer un faux négatif.
 
 **3. Un modèle qui « répond » n'est pas un modèle qui fonctionne.**
 Un GGUF mal quantifié peut produire deux tokens puis s'arrêter. Si les réponses

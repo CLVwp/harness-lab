@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   detectPlatform,
   fingerprint,
   loadPlatform,
+  osKindOf,
   parseProbe,
   platformCachePath,
   platformSection,
@@ -99,4 +101,65 @@ test('le prompt systeme contient la section environnement avant les outils', asy
   assert.match(prompt, /Shell des outils:/);
   assert.ok(prompt.includes(cwd), 'le repertoire de travail reste annonce');
   assert.ok(prompt.indexOf('## Environnement') < prompt.indexOf('## Outils'));
+});
+
+test('macOS : outils BSD et Homebrew, pas les conseils GNU', () => {
+  const info = {
+    ...fingerprint('/Users/x/projet', {}, 'darwin'),
+    available: ['ls', 'cat', 'grep', 'rm', 'which', 'find', 'sed', 'node', 'git', 'python3', 'brew'],
+  };
+  assert.equal(info.osKind, 'mac');
+  const section = platformSection(info);
+  assert.match(section, /macOS/);
+  assert.match(section, /BSD/, "sed -i de macOS n'a pas la syntaxe GNU");
+  assert.match(section, /sed -i ''/);
+  assert.match(section, /brew install/);
+  assert.match(section, /python absent: utilise python3/);
+  assert.ok(!/Outils GNU/.test(section));
+});
+
+test('Linux : outils GNU et le gestionnaire de paquets reellement present', () => {
+  const apt = platformSection({
+    ...fingerprint('/home/x/projet', {}, 'linux'),
+    available: ['ls', 'cat', 'grep', 'rm', 'which', 'find', 'sed', 'node', 'git', 'python3', 'apt-get'],
+  });
+  assert.match(apt, /Linux/);
+  assert.match(apt, /Outils GNU/);
+  assert.match(apt, /apt-get install/);
+  assert.ok(!/BSD/.test(apt));
+
+  // Alpine : apk, et pas de brew.
+  const alpine = platformSection({
+    ...fingerprint('/home/x/projet', {}, 'linux'),
+    available: ['ls', 'cat', 'grep', 'rm', 'which', 'find', 'sed', 'npm', 'apk'],
+  });
+  assert.match(alpine, /apk add/);
+  assert.match(alpine, /Absentes: .*node/);
+});
+
+test('le systeme est reconnu depuis la plateforme Node', () => {
+  assert.equal(osKindOf('win32'), 'windows');
+  assert.equal(osKindOf('darwin'), 'mac');
+  assert.equal(osKindOf('linux'), 'linux');
+  assert.equal(osKindOf('freebsd'), 'other');
+  assert.equal(fingerprint('/x', {}, 'darwin').osKind, 'mac');
+});
+
+test('un cache sans osKind (ancienne version) est refait', async () => {
+  const cwd = await sandbox();
+  const file = platformCachePath(cwd);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    JSON.stringify({ os: fingerprint(cwd, { ComSpec: CMD }, 'win32').os, arch: process.arch, shell: CMD, family: 'cmd', node: process.version, cwd, available: ['ls'], detectedAt: 'vieux' }),
+  );
+
+  const calls: number[] = [];
+  const info = loadPlatform(cwd, { ComSpec: CMD }, 'win32', () => {
+    calls.push(1);
+    return ['cat'];
+  });
+  assert.equal(calls.length, 1, 'cache incomplet : on resonde');
+  assert.deepEqual(info.available, ['cat']);
+  assert.equal(info.osKind, 'windows');
 });

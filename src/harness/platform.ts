@@ -19,9 +19,14 @@ import { basename, dirname, extname, join } from 'node:path';
 
 export type ShellFamily = 'cmd' | 'powershell' | 'posix';
 
+/** Le systeme, pas le shell : Linux et macOS partagent `/bin/sh` mais pas les
+ * outils (`sed -i` n'a pas la meme syntaxe), donc il faut les distinguer. */
+export type OsKind = 'windows' | 'mac' | 'linux' | 'other';
+
 /** Ce qui ne coute rien a obtenir : aucun processus lance. */
 export type PlatformFingerprint = {
   os: string;
+  osKind: OsKind;
   arch: string;
   /** Shell que `tools/bash.ts` utilise reellement. */
   shell: string;
@@ -36,8 +41,8 @@ export type PlatformInfo = PlatformFingerprint & {
   detectedAt: string;
 };
 
-/** Les commandes dont l'absence (ou la presence) change la façon de travailler. */
-export const PROBED = [
+/** Outillage commun aux trois systemes (souvent present sur Windows via Git). */
+const COMMON_PROBED = [
   'ls',
   'cat',
   'grep',
@@ -47,9 +52,45 @@ export const PROBED = [
   'wc',
   'sed',
   'node',
+  'npm',
   'git',
+  'make',
   'python',
-] as const;
+  'python3',
+];
+
+/**
+ * On ne sonde que ce qui a un sens sur la machine : annoncer « brew absent »
+ * sur Windows, c'est du bruit paye a chaque tour.
+ */
+export function probedFor(osKind: OsKind): string[] {
+  if (osKind === 'windows') return [...COMMON_PROBED, 'winget', 'choco', 'scoop'];
+  if (osKind === 'mac') return [...COMMON_PROBED, 'brew'];
+  if (osKind === 'linux') return [...COMMON_PROBED, 'apt-get', 'dnf', 'pacman', 'apk'];
+  return COMMON_PROBED;
+}
+
+/** Union : sert au parsing, qui ne doit rien jeter d'utile. */
+const ALL_PROBED = [...new Set(['windows', 'mac', 'linux'].flatMap((k) => probedFor(k as OsKind)))];
+
+/** Le gestionnaire de paquets a conseiller, selon ce que la sonde a trouve. */
+const PACKAGE_MANAGERS: { command: string; hint: string }[] = [
+  { command: 'brew', hint: 'brew install' },
+  { command: 'winget', hint: 'winget install' },
+  { command: 'choco', hint: 'choco install' },
+  { command: 'scoop', hint: 'scoop install' },
+  { command: 'apt-get', hint: 'apt-get install' },
+  { command: 'dnf', hint: 'dnf install' },
+  { command: 'pacman', hint: 'pacman -S' },
+  { command: 'apk', hint: 'apk add' },
+];
+
+export function osKindOf(platform: string = process.platform): OsKind {
+  if (platform === 'win32') return 'windows';
+  if (platform === 'darwin') return 'mac';
+  if (platform === 'linux') return 'linux';
+  return 'other';
+}
 
 export function shellFamilyOf(shell: string): ShellFamily {
   const value = shell.toLowerCase();
@@ -67,6 +108,7 @@ export function fingerprint(
   const shell = explicit || (platform === 'win32' ? (env.ComSpec?.trim() || 'cmd.exe') : '/bin/sh');
   return {
     os: `${osType()} ${release()}`,
+    osKind: osKindOf(platform),
     arch: arch(),
     shell,
     family: shellFamilyOf(shell),
@@ -82,8 +124,8 @@ export function fingerprint(
 export function probeAvailable(fp: PlatformFingerprint): string[] | undefined {
   const command =
     fp.family === 'posix'
-      ? `for c in ${PROBED.join(' ')}; do command -v "$c" >/dev/null 2>&1 && printf '%s ' "$c"; done`
-      : /* cmd / powershell : where.exe accepte plusieurs motifs */ `where ${PROBED.join(' ')}`;
+      ? `for c in ${probedFor(fp.osKind).join(' ')}; do command -v "$c" >/dev/null 2>&1 && printf '%s ' "$c"; done`
+      : /* cmd / powershell : where.exe accepte plusieurs motifs */ `where ${probedFor(fp.osKind).join(' ')}`;
   try {
     const out = execSync(command, {
       cwd: fp.cwd,
@@ -113,10 +155,10 @@ export function parseProbe(output: string, family: ShellFamily): string[] {
       const file = line.trim();
       if (!file) continue;
       const name = basename(file, extname(file)).toLowerCase();
-      if ((PROBED as readonly string[]).includes(name)) found.add(name);
+      if (ALL_PROBED.includes(name)) found.add(name);
     }
   }
-  return PROBED.filter((c) => found.has(c));
+  return ALL_PROBED.filter((c) => found.has(c));
 }
 
 export function platformCachePath(cwd: string): string {
@@ -124,7 +166,14 @@ export function platformCachePath(cwd: string): string {
 }
 
 function sameFingerprint(a: PlatformFingerprint, b: PlatformFingerprint): boolean {
-  return a.os === b.os && a.arch === b.arch && a.shell === b.shell && a.node === b.node && a.cwd === b.cwd;
+  return (
+    a.os === b.os &&
+    a.osKind === b.osKind &&
+    a.arch === b.arch &&
+    a.shell === b.shell &&
+    a.node === b.node &&
+    a.cwd === b.cwd
+  );
 }
 
 /** Detecte avec sonde (utilise par `loadPlatform` quand le cache est perime). */
@@ -182,18 +231,33 @@ function writeCache(cwd: string, info: PlatformInfo): void {
  * il doit rester negligeable devant un budget de contexte de 3 200 tokens.
  */
 export function platformSection(info: PlatformInfo): string {
-  const lines = ['## Environnement', `OS: ${info.os} (${info.arch}). Shell des outils: ${info.shell}.`];
+  const label = { windows: 'Windows', mac: 'macOS', linux: 'Linux', other: 'OS inconnu' }[info.osKind];
+  const lines = ['## Environnement', `OS: ${info.os} (${info.arch}, ${label}). Shell des outils: ${info.shell}.`];
+
+  const packages = PACKAGE_MANAGERS.find((p) => info.available?.includes(p.command));
 
   if (info.available) {
     const there = info.available.join(' ');
-    const missing = PROBED.filter((c) => !info.available!.includes(c));
+    const missing = probedFor(info.osKind).filter((c) => !info.available!.includes(c));
     lines.push(`Trouvees dans le PATH: ${there || '(aucune)'}.${missing.length > 0 ? ` Absentes: ${missing.join(' ')}.` : ''}`);
   }
 
   if (info.family === 'cmd') {
     lines.push('Builtins cmd.exe toujours disponibles: dir, type, findstr, del, where, copy, move, mkdir.');
+    if (packages) lines.push(`Paquets: ${packages.hint} ...`);
   } else if (info.family === 'powershell') {
     lines.push('PowerShell: Get-ChildItem, Get-Content, Select-String, Remove-Item, Get-Command.');
+  } else if (info.osKind === 'mac') {
+    // Le piege macOS n'est pas l'absence de commandes, c'est BSD vs GNU.
+    lines.push('Outils BSD (macOS), pas GNU: sed -i exige une extension (sed -i \'\' ...), grep -P absent, xargs sans -r, pas de --color=auto.');
+    if (packages) lines.push(`Paquets: ${packages.hint} ...`);
+  } else if (info.osKind === 'linux') {
+    lines.push('Outils GNU: sed -i "s/a/b/" direct, grep -P disponible.');
+    if (packages) lines.push(`Paquets: ${packages.hint} ... (root requis, sinon rien n'est installable).`);
+  }
+
+  if (info.available && !info.available.includes('python') && info.available.includes('python3')) {
+    lines.push('python absent: utilise python3.');
   }
 
   lines.push(

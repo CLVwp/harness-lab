@@ -55,7 +55,23 @@ négatif coûte plus cher que le silence.
 Ce qui coûte un processus est mis en cache : `.harness/platform.json` est relu
 tel quel tant que l'OS, le shell, l'archi, Node et le cwd n'ont pas changé. Poser
 `HARNESS_SHELL=bash` plus tard invalide le cache — sinon on continuerait à
-décrire un shell qui n'est plus utilisé.
+décrire un shell qui n'est plus utilisé. La sonde prend ~0,6 s une fois par
+projet (Windows, 17 motifs) puis 0 s.
+
+### Trois systèmes, trois pièges (pas trois versions du même)
+
+| OS | Ce qui coûte des tours | Ce que le bloc ajoute |
+|---|---|---|
+| Windows | `ls` absent... ou présent via Git ; `dir`/`type` sont des builtins | builtins cmd + gestionnaire de paquets (`winget`, `choco`, `scoop`) |
+| macOS | BSD et non GNU : `sed -i` exige une extension, `grep -P` absent, `xargs` sans `-r` | rappel BSD + `brew install` |
+| Linux | `python` souvent absent alors que `python3` est là ; paquets selon la distribution | rappel GNU + `apt-get`/`dnf`/`pacman`/`apk` réellement trouvé |
+
+On ne sonde que ce qui existe sur la machine (`probedFor(osKind)`) : annoncer
+« brew absent » sur Windows serait du bruit payé à chaque tour.
+
+Vérifié en réel sous WSL2 (Linux, 6.6.87) pour la branche POSIX
+(`ls cat grep rm which find wc sed npm apk`) ; macOS est couvert par les tests
+avec un jeu de commandes injecté, faute de machine sous la main.
 
 ```bash
 cat .harness/platform.json   # ce que le modèle a lu au démarrage
