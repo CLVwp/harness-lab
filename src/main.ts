@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import type { Message } from './core/types.ts';
 import { loadDotEnv, resolveConfig, buildProvider } from './config.ts';
 import { createAgent, type AgentStopReason } from './harness/agent.ts';
-import { createPolicy } from './harness/permissions.ts';
+import { createPolicy, MODE_INFO, normalizeMode } from './harness/permissions.ts';
 import { buildSystemPrompt } from './harness/prompt.ts';
 import { SessionStore } from './harness/session.ts';
 import { createDefaultTools, createToolRegistry } from './harness/tools/index.ts';
@@ -35,8 +35,9 @@ Options:
   --context-budget <n>              tokens de contexte (defaut 24000)
   --token-budget <n>                budget total de tokens pour la session
   --think <on|off>                  activer/desactiver la reflexion du modele
-  --read-only                       aucun outil modifiant
-  --yolo                            tout autoriser sauf suppression
+  --mode <mode>                     permissions: default | accept | auto | read-only
+  --read-only                       alias de --mode read-only
+  --yolo                            alias de --mode auto
   --no-session                      ne pas persister la session
   --show-reasoning                  afficher le bloc de reflexion
   --no-color                        desactiver les couleurs
@@ -69,6 +70,7 @@ async function main(): Promise<number> {
         'token-budget': { type: 'string' },
         'read-only': { type: 'boolean' },
         yolo: { type: 'boolean' },
+        mode: { type: 'string' },
         'no-session': { type: 'boolean' },
         'show-reasoning': { type: 'boolean' },
         'no-color': { type: 'boolean' },
@@ -101,7 +103,12 @@ async function main(): Promise<number> {
   const provider = buildProvider(cfg);
   const tools = createDefaultTools();
   const registry = createToolRegistry(tools);
-  const policyMode = flags['read-only'] ? 'read-only' : flags.yolo ? 'yolo' : 'default';
+  const policyMode = normalizeMode(flags.mode ?? (flags['read-only'] ? 'read-only' : flags.yolo ? 'auto' : 'default'));
+  if (!policyMode) {
+    process.stderr.write(`mode inconnu: ${flags.mode}\nmodes: ${Object.keys(MODE_INFO).join(', ')}\n`);
+    return 2;
+  }
+  // Objet mutable partage : /mode le change sans que rien d'autre ne le sache.
   const policy = createPolicy(policyMode);
 
   const systemPrompt = buildSystemPrompt({
@@ -186,7 +193,8 @@ async function main(): Promise<number> {
     `provider : ${cfg.providerId} (${cfg.model})\n`,
     `cwd      : ${cfg.cwd}\n`,
     `outils   : ${registry.names().join(', ')}\n`,
-    `permis.  : ${policyMode}\n`,
+    `permis.  : ${policy.mode} — ${MODE_INFO[policy.mode]}\n`,
+    `contexte : ${cfg.contextBudget} tokens (reserve sortie ${cfg.reserveOutput})\n`,
     `session  : ${session ? session.id : '(non persistee)'}\n`,
   ].join('');
 
@@ -204,7 +212,7 @@ async function main(): Promise<number> {
       contextBudget: cfg.contextBudget,
       cwd: cfg.cwd,
       sessionDir: cfg.sessionDir,
-      policy: policyMode,
+      policy,
     },
   });
 

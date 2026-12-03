@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgent, type AgentEvent, type AgentOptions } from '../src/harness/agent.ts';
 import { createMockProvider, type MockTurn } from '../src/core/providers/mock.ts';
-import { createPolicy } from '../src/harness/permissions.ts';
+import { createPolicy, setMode } from '../src/harness/permissions.ts';
 import { createDefaultTools } from '../src/harness/tools/index.ts';
 
 async function sandbox(): Promise<string> {
@@ -116,6 +116,25 @@ test('une permission refusee devient une erreur d outil et la boucle continue', 
   assert.equal(result?.ok, false);
   assert.match(result!.preview, /refuse/);
   assert.equal((events.at(-1) as { stopReason: string }).stopReason, 'completed');
+});
+
+test('changer le mode apres createAgent suffit : l agent relit la meme politique', async () => {
+  const cwd = await sandbox();
+  const policy = createPolicy('default');
+  const agent = makeAgent(
+    [
+      { kind: 'tools', calls: [{ name: 'write_file', args: { path: 'y.txt', content: 'y' } }] },
+      { kind: 'text', text: 'ecrit' },
+    ],
+    cwd,
+    { policy },
+  );
+
+  // Aucun approbateur cable : en 'default' ce serait un refus.
+  setMode(policy, 'accept');
+  const events = await collect(agent, 'ecris');
+  const result = events.find((e) => e.type === 'tool_result') as { ok: boolean } | undefined;
+  assert.equal(result?.ok, true);
 });
 
 test('maxSteps borne la boucle', async () => {

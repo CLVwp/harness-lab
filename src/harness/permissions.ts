@@ -12,7 +12,22 @@
 
 export type Decision = 'allow' | 'deny' | 'ask';
 
+/**
+ * Modes, du plus prudent au plus permissif. C'est la seule chose que
+ * l'utilisateur pilote : la politique par outil en decoule.
+ */
+export type PermissionMode = 'read-only' | 'default' | 'accept' | 'auto';
+
+export const MODE_INFO: Record<PermissionMode, string> = {
+  'read-only': 'lecture seule, aucune modification',
+  default: 'lecture libre, ecriture et bash sur approbation',
+  accept: 'ecriture de fichiers libre, bash sur approbation',
+  auto: 'tout autorise, sauf suppression et commandes sensibles (git push, rm -rf...)',
+};
+
 export type PermissionPolicy = {
+  /** Mode courant. Modifie par /mode, et lit par l'UI. */
+  mode: PermissionMode;
   default: Decision;
   tools: Record<string, Decision>;
 };
@@ -80,24 +95,51 @@ export async function authorize(opts: {
     : { allowed: false, reason: `refuse par l'utilisateur${danger ? ` (${danger})` : ''}` };
 }
 
-export function createPolicy(mode: 'default' | 'read-only' | 'yolo' = 'default'): PermissionPolicy {
-  if (mode === 'read-only') {
-    return { default: 'deny', tools: { read_file: 'allow', list_dir: 'allow', glob: 'allow', grep: 'allow' } };
+const READ_TOOLS = { read_file: 'allow', list_dir: 'allow', glob: 'allow', grep: 'allow' } as const;
+
+/** Alias acceptes a la saisie (`yolo`, `plan`, `edits`...). */
+export function normalizeMode(value: string): PermissionMode | undefined {
+  const v = value.trim().toLowerCase();
+  if (v === 'read-only' || v === 'readonly' || v === 'ro' || v === 'plan') return 'read-only';
+  if (v === 'default' || v === 'ask' || v === 'normal') return 'default';
+  if (v === 'accept' || v === 'accept-edits' || v === 'edits' || v === 'write') return 'accept';
+  if (v === 'auto' || v === 'yolo' || v === 'bypass') return 'auto';
+  return undefined;
+}
+
+export function createPolicy(mode: PermissionMode | string = 'default'): PermissionPolicy {
+  const resolved = normalizeMode(String(mode)) ?? 'default';
+  switch (resolved) {
+    case 'read-only':
+      return { mode: resolved, default: 'deny', tools: { ...READ_TOOLS } };
+    case 'accept':
+      return { mode: resolved, default: 'ask', tools: { ...READ_TOOLS, write_file: 'allow', edit_file: 'allow', delete_file: 'ask', bash: 'ask' } };
+    case 'auto':
+      // Suppression a part : irreversible, et rien n'oblige a la faire sans
+      // regarder. Le reste passe, les motifs dangereux restent escalades.
+      return { mode: resolved, default: 'allow', tools: { delete_file: 'ask' } };
+    default:
+      return {
+        mode: 'default',
+        default: 'ask',
+        tools: {
+          ...READ_TOOLS,
+          write_file: 'ask',
+          edit_file: 'ask',
+          delete_file: 'ask',
+          bash: 'ask',
+        },
+      };
   }
-  if (mode === 'yolo') {
-    return { default: 'allow', tools: { delete_file: 'ask' } };
-  }
-  return {
-    default: 'ask',
-    tools: {
-      read_file: 'allow',
-      list_dir: 'allow',
-      glob: 'allow',
-      grep: 'allow',
-      write_file: 'ask',
-      edit_file: 'ask',
-      delete_file: 'ask',
-      bash: 'ask',
-    },
-  };
+}
+
+/**
+ * Change le mode SUR PLACE : agent, REPL et UI partagent la meme reference,
+ * donc personne n'a besoin d'etre notifie.
+ */
+export function setMode(policy: PermissionPolicy, mode: PermissionMode): void {
+  const next = createPolicy(mode);
+  policy.mode = next.mode;
+  policy.default = next.default;
+  policy.tools = next.tools;
 }

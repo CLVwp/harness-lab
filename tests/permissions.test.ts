@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { authorize, createPolicy, dangerReason } from '../src/harness/permissions.ts';
+import { authorize, createPolicy, dangerReason, setMode } from '../src/harness/permissions.ts';
 import { resolveInside } from '../src/harness/tools/types.ts';
 import { join } from 'node:path';
 
@@ -51,7 +51,7 @@ test('read-only interdit toute ecriture meme avec approbation', async () => {
 
 test('une commande dangereuse escalade allow -> ask', async () => {
   assert.equal(dangerReason('bash', { command: 'git push origin main' }), 'git push (ecrit sur un depot distant)');
-  const policy = { default: 'allow' as const, tools: {} };
+  const policy = createPolicy('auto');
   const result = await authorize({ policy, tool: 'bash', args: { command: 'git push' }, approve: async () => false });
   assert.equal(result.allowed, false);
   assert.match(result.reason ?? '', /git push/);
@@ -72,4 +72,47 @@ test('resolveInside refuse de sortir du repertoire de travail', () => {
 test('resolveInside autorise la racine elle-meme', () => {
   const cwd = process.cwd();
   assert.equal(resolveInside(cwd, '.'), cwd);
+});
+
+test('accept autorise les ecritures de fichiers mais demande pour bash', async () => {
+  const policy = createPolicy('accept');
+  const write = await authorize({ policy, tool: 'write_file', args: { path: 'a', content: 'x' } });
+  assert.equal(write.allowed, true, 'ecriture sans approbation en mode accept');
+
+  const shell = await authorize({ policy, tool: 'bash', args: { command: 'mkdir test' }, approve: async () => false });
+  assert.equal(shell.allowed, false, 'bash reste sur approbation en mode accept');
+});
+
+test('auto autorise tout mais escalade quand meme les commandes sensibles', async () => {
+  const policy = createPolicy('auto');
+  const ok = await authorize({ policy, tool: 'bash', args: { command: 'mkdir test' } });
+  assert.equal(ok.allowed, true);
+
+  let asked = false;
+  const danger = await authorize({
+    policy,
+    tool: 'bash',
+    args: { command: 'git push origin main' },
+    approve: async () => {
+      asked = true;
+      return false;
+    },
+  });
+  assert.equal(asked, true, 'git push doit passer par une approbation meme en auto');
+  assert.equal(danger.allowed, false);
+});
+
+test('setMode change la politique a chaud, sur la meme reference', async () => {
+  const policy = createPolicy('default');
+  const before = await authorize({ policy, tool: 'write_file', args: { path: 'a', content: 'x' }, nonInteractive: true });
+  assert.equal(before.allowed, false);
+
+  setMode(policy, 'auto');
+  assert.equal(policy.mode, 'auto');
+  const after = await authorize({ policy, tool: 'write_file', args: { path: 'a', content: 'x' } });
+  assert.equal(after.allowed, true);
+
+  setMode(policy, 'read-only');
+  const blocked = await authorize({ policy, tool: 'write_file', args: { path: 'a', content: 'x' } });
+  assert.equal(blocked.allowed, false);
 });

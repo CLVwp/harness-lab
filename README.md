@@ -15,7 +15,7 @@ node demos/05-boucle.ts
 
 Un provider `mock` scripte un scénario : vous voyez la boucle complète
 (appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
-les 67 tests reproductibles.
+les 81 tests reproductibles.
 
 ## Démarrage avec un vrai modèle
 
@@ -90,7 +90,7 @@ src/
   config.ts        # env + flags -> config resolue
   main.ts          # assemblage
 demos/             # une demo par couche, executable seule
-tests/             # node:test (67 tests, mock provider)
+tests/             # node:test (81 tests, mock provider)
 docs/              # un chapitre par couche
 ```
 
@@ -99,15 +99,22 @@ docs/              # un chapitre par couche
 ```bash
 npm start                 # REPL interactif
 npm run print -- "..."    # mode non interactif
-npm test                  # 67 tests, hors ligne
+npm test                  # 81 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
-Dans le REPL : `/help`, `/tools`, `/context`, `/compact`, `/clear`, `/exit`.
+Dans le REPL : `/help`, `/tools`, `/mode`, `/context`, `/compact`, `/clear`, `/exit`.
 Ctrl+C interrompt une génération sans tuer le processus.
 
-Options utiles : `--read-only`, `--yolo`, `--max-steps`, `--context-budget`,
-`--token-budget`, `--resume <id>`, `--no-session`, `--show-reasoning`.
+Options utiles : `--mode <default|accept|auto|read-only>` (alias `--yolo`,
+`--read-only`), `--max-steps`, `--context-budget`, `--token-budget`,
+`--resume <id>`, `--no-session`, `--show-reasoning`.
+
+La ligne de prompt tient l'etat sous les yeux, et `/mode` le change a chaud :
+
+```
+[ollama/qwen3.5:9b-q8_0 · ~2100/3200 tok · default] ›
+```
 
 ## Deux pièges qui font perdre des heures
 

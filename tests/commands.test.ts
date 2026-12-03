@@ -14,13 +14,14 @@ async function setup(turns = 3): Promise<CommandContext> {
   const dir = await mkdtemp(join(tmpdir(), 'harness-cmd-sess-'));
   const cwd = await mkdtemp(join(tmpdir(), 'harness-cmd-work-'));
   const session = await SessionStore.create(dir, { cwd, provider: 'mock', model: 'mock-1' });
+  const policy = createPolicy('read-only');
   const agent = createAgent({
     provider: createMockProvider([{ kind: 'text', text: 'RESUME FACTICE' }]),
     model: 'mock-1',
     tools: createDefaultTools(),
     systemPrompt: 'SYSTEME',
     cwd,
-    policy: createPolicy('read-only'),
+    policy,
     session,
   });
   for (let i = 0; i < turns; i += 1) {
@@ -36,7 +37,7 @@ async function setup(turns = 3): Promise<CommandContext> {
     contextBudget: 4000,
     cwd,
     sessionDir: dir,
-    policy: 'read-only',
+    policy,
   };
 }
 
@@ -108,4 +109,18 @@ test('/exit demande la sortie, /sessions liste les sessions', async () => {
   assert.equal((await dispatchCommand('/exit', ctx))?.exit, true);
   const text = (await dispatchCommand('/sessions', ctx))?.render ?? '';
   assert.ok(text.includes(ctx.session!.id));
+});
+
+test('/mode change le mode de permissions, /context le refleter', async () => {
+  const ctx = await setup();
+  assert.match((await dispatchCommand('/mode', ctx))?.render ?? '', /mode actuel: read-only/);
+
+  assert.match((await dispatchCommand('/mode yolo', ctx))?.render ?? '', /mode: auto/);
+  assert.equal(ctx.policy.mode, 'auto');
+  assert.equal(ctx.policy.default, 'allow', "l'agent lit la meme reference, pas une copie");
+
+  assert.match((await dispatchCommand('/context', ctx))?.render ?? '', /permissions   : auto/);
+
+  assert.match((await dispatchCommand('/mode nope', ctx))?.render ?? '', /mode inconnu/);
+  assert.equal(ctx.policy.mode, 'auto', 'un mode inconnu ne change rien');
 });

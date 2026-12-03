@@ -12,9 +12,32 @@ Presets (`createPolicy`) :
 
 | Mode | Effet |
 |------|-------|
-| `default` | lecture autorisée ; `write_file`, `edit_file`, `delete_file`, `bash` demandent |
 | `read-only` | tout refusé sauf lecture (même avec approbation) |
-| `yolo` | tout autorisé sauf `delete_file` |
+| `default` | lecture autorisée ; `write_file`, `edit_file`, `delete_file`, `bash` demandent |
+| `accept` | `write_file` / `edit_file` libres ; `bash` et `delete_file` demandent |
+| `auto` | tout autorisé sauf `delete_file`, et l'escalade garde les commandes destructrices sur `ask` |
+
+## Changer de mode à chaud
+
+Le mode n'est pas figé au démarrage : c'est le seul réglage qu'on veut pouvoir
+bouger en cours de tâche (« bon, laisse tomber les approbations pour ce
+refactor »).
+
+```ts
+setMode(policy, 'auto');   // mute l'objet SUR PLACE
+```
+
+Tout le monde tient la **même référence** (`CommandContext.policy`), donc rien
+n'a besoin d'être notifié : au prochain appel d'outil, `authorize` lit déjà la
+nouvelle politique. Le prompt affiche le mode courant, on voit donc l'effet
+immédiatement.
+
+Deux façons de le changer :
+
+| Point d'entrée | Exemple |
+|---|---|
+| flag | `--mode accept` (alias : `--yolo` = `auto`, `--read-only` = `read-only`) |
+| REPL | `/mode auto`, `/mode` sans argument pour lister |
 
 ## L'escalade automatique
 
@@ -27,7 +50,7 @@ Une politique `allow` peut être **relevée** à `ask` par une liste de motifs :
 { test: /\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh/, reason: 'script distant execute' }
 ```
 
-Même en `--yolo`, une commande destructrice doit être vue par un humain.
+Même en mode `auto`, une commande destructrice doit être vue par un humain.
 
 ## Le mode non interactif
 
@@ -35,7 +58,7 @@ Même en `--yolo`, une commande destructrice doit être vue par un humain.
 **`deny`**. Ce n'est pas un détail d'implémentation, c'est ce qui rend le mode
 scriptable sûr. Un `-p` qui attendrait une saisie serait un `-p` qui bloque en CI.
 
-Vérifié en réel : `-p` sans `--yolo` refuse `write_file` et le modèle reçoit
+Vérifié en réel : `-p` en mode `default` refuse `write_file` et le modèle reçoit
 `appel refuse (…). Ne pas reessayer a l'identique.`
 
 ## L'approbation, dans la même boucle de lecture

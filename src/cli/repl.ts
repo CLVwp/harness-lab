@@ -13,6 +13,7 @@
 import { createInterface } from 'node:readline/promises';
 import type { Agent } from '../harness/agent.ts';
 import type { Approver, ApprovalRequest } from '../harness/permissions.ts';
+import { estimateConversationTokens } from '../harness/tokens.ts';
 import { dispatchCommand, type CommandContext } from './commands.ts';
 import type { Renderer } from './render.ts';
 
@@ -118,8 +119,18 @@ export async function startRepl(opts: ReplOptions): Promise<void> {
     await run(opts.initialPrompt.trim());
   }
 
+  // Quatre infos qu'on veut toujours sous les yeux : qui repond, quelle taille
+  // de contexte il reste, et ce que l'agent a le droit de faire.
+  // ponytail: le mode ne se change qu'avec /mode ; un cycle au clavier
+  // (Shift+Tab, comme dans Claude Code) demanderait de gerer les keypress de
+  // readline a la place des lignes.
+  const statusLine = () => {
+    const used = estimateConversationTokens(agent.messages);
+    return `[${ctx.provider}/${ctx.model} \u00b7 ~${used}/${ctx.contextBudget} tok \u00b7 ${ctx.policy.mode}]`;
+  };
+
   while (!closed) {
-    process.stdout.write('\n\u203A ');
+    process.stdout.write(`\n${statusLine()} \u203A `);
     const line = await nextLine();
     if (line === null) break;
 
