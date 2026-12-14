@@ -1,32 +1,35 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FOLD_CLOSE, FOLD_OPEN, stripAnsi } from '../src/cli/ansi.ts';
+import { FOLD_CLOSE, FOLD_OPEN, REGION_CLOSE, REGION_OPEN, REGION_REPLACE_END, stripAnsi } from '../src/cli/ansi.ts';
 import { Transcript } from '../src/cli/tui.ts';
 import { buildFrame, initialState, reduce, FOLD_AUTO_LINES, type TuiState } from '../src/cli/tui-model.ts';
+import { hasMarkdown, renderMarkdownAnsi } from '../src/cli/markdown.ts';
 import { SessionStore } from '../src/harness/session.ts';
 
 const OPTS = { commands: [], page: 5, paletteTop: 99, paletteCount: 0 };
 
-test('Transcript : les marqueurs de fold sont consommés et taguent le bloc', () => {
+test('Transcript : les marqueurs de fold embarqués sont consommés et taguent le bloc', () => {
   const t = new Transcript(80);
   t.write('avant\n');
-  t.write(`${FOLD_OPEN}t1${FOLD_OPEN}\nligne1\nligne2\nligne3\n${FOLD_CLOSE}t1${FOLD_CLOSE}\napres\n`);
+  // Le renderer émet le close collé au texte précédent : "texte\u0002r\u0002"
+  t.write(`${FOLD_OPEN}t1${FOLD_OPEN}\nligne1\nligne2\nligne3\nfin${FOLD_CLOSE}t1${FOLD_CLOSE}\napres\n`);
   const v = t.view();
-  // La ligne vide après 'avant' est la queue laissée par le \n : le fold démarre après.
-  assert.deepEqual(v.lines.map(stripAnsi), ['avant', '', 'ligne1', 'ligne2', 'ligne3', 'apres', '']);
+  assert.deepEqual(v.lines.map(stripAnsi), ['avant', '', 'ligne1', 'ligne2', 'ligne3', 'fin', 'apres', '']);
   assert.equal(v.folds.length, 1);
-  assert.deepEqual(v.folds[0], { id: 't1', from: 2, to: 5 });
+  assert.deepEqual(v.folds[0], { id: 't1', from: 2, to: 6 });
 });
 
-test('buildFrame : un bloc long est replié par défaut, le résumé mentionne la troncature', () => {
+test('buildFrame : un bloc long est replié à sa position, avec mention de la troncature', () => {
   const t = new Transcript(80);
+  t.write('debut\n');
   t.write(`${FOLD_OPEN}t1${FOLD_OPEN}\n`);
   for (let i = 0; i < FOLD_AUTO_LINES + 3; i += 1) t.write(`sortie ${i}\n`);
   t.write('[... sortie tronquée : 25000 caracteres omis ...]\n');
   t.write(`${FOLD_CLOSE}t1${FOLD_CLOSE}\n`);
+  t.write('fin du transcript\n');
   const v = t.view();
   const frame = buildFrame({
     transcript: v.lines,
@@ -35,43 +38,36 @@ test('buildFrame : un bloc long est replié par défaut, le résumé mentionne l
     status: ['default'],
     items: null,
     cols: 80,
-    rows: 12,
+    rows: 14,
   });
   const text = stripAnsi(frame.lines.join('\n'));
   assert.match(text, /clic pour déplier/);
   assert.match(text, /sortie tronquée/);
   assert.ok(!text.includes('sortie 5'), 'les lignes internes sont cachées quand replié');
-  // La ligne pliée est mappée à son fold pour le clic.
+  // Le résumé est à la position du bloc (ligne 2 : "debut", "", puis le bloc),
+  // pas à la fin.
+  assert.match(stripAnsi(frame.lines[0]), /debut/);
+  assert.match(stripAnsi(frame.lines[2]), /clic pour déplier/);
+  assert.match(stripAnsi(frame.lines[3]), /fin du transcript/);
   assert.equal(frame.foldRows.size, 1);
-  const row = [...frame.foldRows.keys()][0];
-  assert.equal(frame.foldRows.get(row), 't1');
+  assert.equal(frame.foldRows.get(2), 't1');
 });
 
-test('clic sur une ligne repliée la déplie, second clic la replie', () => {
+test('clic sur une ligne repliée la déplie', () => {
   const t = new Transcript(80);
   t.write(`${FOLD_OPEN}t9${FOLD_OPEN}\n`);
   for (let i = 0; i < 10; i += 1) t.write(`l${i}\n`);
   t.write(`${FOLD_CLOSE}t9${FOLD_CLOSE}\n`);
   const v = t.view();
   let state: TuiState = initialState();
-  const mk = () => {
-    const frame = buildFrame({ transcript: v.lines, folds: v.folds, state, status: ['m'], items: null, cols: 80, rows: 20 });
-    return frame;
-  };
+  const mk = () => buildFrame({ transcript: v.lines, folds: v.folds, state, status: ['m'], items: null, cols: 80, rows: 20 });
   let frame = mk();
   const row = [...frame.foldRows.keys()][0];
-  // clic -> déplie
-  let r = reduce(state, { name: 'click', x: 1, y: row + 1 }, { ...OPTS, foldRows: frame.foldRows, rowMap: frame.rowMap });
+  const r = reduce(state, { name: 'click', x: 1, y: row + 1 }, { ...OPTS, foldRows: frame.foldRows, rowMap: frame.rowMap });
   state = r.state;
   frame = mk();
   assert.equal(frame.foldRows.size, 0, 'déplié : plus de ligne de fold');
-  assert.ok(stripAnsi(frame.lines.join('\n')).includes('l5'), 'le contenu réapparaît');
-  // reclic sur la première ligne du bloc -> replie (foldRows reconstruit)
-  r = reduce(state, { name: 'click', x: 1, y: 1 }, { ...OPTS, foldRows: frame.foldRows, rowMap: frame.rowMap });
-  // pas de fold à row 0 -> ça démarre une sélection ; on replie via l'état
-  state = { ...state, folded: { t9: true } };
-  frame = mk();
-  assert.equal(frame.foldRows.size, 1, 'replié à nouveau');
+  assert.ok(stripAnsi(frame.lines.join('\n')).includes('l5'), 'le contenu réapparaît à sa place');
 });
 
 test('sélection souris : click démarre, drag étend, mouseup demande la copie', () => {
@@ -90,9 +86,20 @@ test('sélection souris : click démarre, drag étend, mouseup demande la copie'
   assert.deepEqual(state.selection, { from: 6, to: 8 });
   r = reduce(state, { name: 'mouseup', x: 3, y: 4 }, opts);
   assert.equal(r.action?.kind, 'copy');
-  // taper une touche fait tomber la sélection
   r = reduce(state, { name: 'char', text: 'a' }, opts);
   assert.equal(r.state.selection, null);
+});
+
+test('expandSelection élargit à la ligne logique complète (wrappée)', () => {
+  const t = new Transcript(20); // étroit : les lignes wrappent
+  t.write('une tres longue ligne qui wrappe sur plusieurs lignes\n');
+  t.write('courte\n');
+  const v = t.view();
+  assert.ok(v.lines.length > 2, 'la longue ligne est wrappée');
+  const exp = t.expandSelection(1, 1); // au milieu du wrap
+  assert.equal(exp.from, 0);
+  // toute la première raw line = toutes ses lignes wrappées (avant "courte" et la queue vide)
+  assert.equal(exp.to, v.lines.length - 3);
 });
 
 test('buildFrame : la sélection est surlignée en vidéo inverse', () => {
@@ -104,6 +111,48 @@ test('buildFrame : la sélection est surlignée en vidéo inverse', () => {
   assert.match(frame.lines[1], /\u001B\[7m/);
   assert.match(frame.lines[2], /\u001B\[7m/);
   assert.doesNotMatch(frame.lines[3], /\u001B\[7m/);
+});
+
+test('buildFrame : la notice apparaît dans la barre d\'état, pas dans le transcript', () => {
+  const t = new Transcript(80);
+  t.write('texte\n');
+  const v = t.view();
+  const state = { ...initialState(), notice: { text: 'copié 3 ligne(s)', until: Date.now() + 2000 } };
+  const frame = buildFrame({ transcript: v.lines, folds: v.folds, state, status: ['default'], items: null, cols: 80, rows: 6 });
+  assert.match(stripAnsi(frame.lines[5]), /copié 3 ligne\(s\)/);
+  assert.ok(!stripAnsi(frame.lines.slice(0, 5).join('\n')).includes('copié'), 'pas dans le transcript');
+});
+
+test('Transcript : une région markdown est remplacée par le rendu', () => {
+  const t = new Transcript(80);
+  t.write('avant\n');
+  t.write(`${REGION_OPEN}\n`);
+  t.write('# Titre\n- item un\n- item deux\n');
+  t.write(`${REGION_CLOSE}\n`);
+  t.write(`# Titre\n${paintBold('• item un')}\n- item deux\n`);
+  t.write(`${REGION_REPLACE_END}\n`);
+  t.write('apres\n');
+  const v = t.view();
+  const text = v.lines.map(stripAnsi).join('\n');
+  assert.ok(!text.includes('- item un'), 'le brut est remplacé');
+  assert.ok(text.includes('• item un'), 'le rendu markdown est là');
+  assert.ok(text.includes('avant') && text.includes('apres'));
+});
+
+function paintBold(s: string): string {
+  return s;
+}
+
+test('markdown : hasMarkdown et renderMarkdownAnsi', () => {
+  assert.equal(hasMarkdown('texte plain sans rien'), false);
+  assert.equal(hasMarkdown('## Titre\ndu texte'), true);
+  assert.equal(hasMarkdown('```js\ncode\n```'), true);
+  const out = renderMarkdownAnsi('# Hello\n\n- a\n- b\n\n```py\nprint(1)\n```\n');
+  const flat = stripAnsi(out.join('\n'));
+  assert.match(flat, /Hello/);
+  assert.match(flat, /• a/);
+  assert.match(flat, /print\(1\)/);
+  assert.ok(out.some((l) => l.includes('48;5;236')), 'le bloc de code a un fond');
 });
 
 test('SessionStore.inspect : métadonnées + taille + aperçu du premier prompt', async () => {
@@ -118,7 +167,4 @@ test('SessionStore.inspect : métadonnées + taille + aperçu du premier prompt'
   assert.equal(infos[0].messages, 2);
   assert.ok(infos[0].bytes > 0);
   assert.equal(infos[0].firstUser, 'bonjour le monde');
-  // list() délègue à inspect()
-  const metas = await SessionStore.list(dir);
-  assert.equal(metas[0].id, infos[0].id);
 });

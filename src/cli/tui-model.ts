@@ -32,6 +32,8 @@ export type TuiState = {
   selection: { from: number; to: number } | null;
   /** Folds pliés manuellement : id -> true/false (absent = auto selon la taille). */
   folded: Record<string, boolean>;
+  /** Message temporaire affiché dans la barre d'état (copie, etc.). */
+  notice: { text: string; until: number } | null;
 };
 
 export function initialState(promptLabel = '\u203A '): TuiState {
@@ -46,6 +48,7 @@ export function initialState(promptLabel = '\u203A '): TuiState {
     promptLabel,
     selection: null,
     folded: {},
+    notice: null,
   };
 }
 
@@ -368,8 +371,11 @@ export function buildFrame(args: {
 
   // --- Barre d'etat : derniere ligne, à-plat gris (pas de video inverse),
   // premier segment (le mode) en accent, séparateurs en hairline.
-  const seg = status
-    .map((s, i) => (i === 0 ? paint(C.accent, s) : paint(C.muted, s)))
+  const segs = [...status];
+  const hasNotice = state.notice !== null && Date.now() < state.notice.until;
+  if (hasNotice) segs.push(state.notice!.text);
+  const seg = segs
+    .map((s, i) => (i === 0 || (hasNotice && i === segs.length - 1) ? paint(C.accent, s) : paint(C.muted, s)))
     .join(paint(C.faint, ' \u00B7 '));
   const clipped = truncateVisible(seg, cols);
   const pad = ' '.repeat(Math.max(0, cols - visibleLength(clipped)));

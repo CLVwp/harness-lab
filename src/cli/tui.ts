@@ -12,7 +12,7 @@
  *  - ici : le cablage avec l'agent, les commandes et les approbations.
  */
 
-import { C, FOLD_CLOSE, FOLD_OPEN, paint, stripAnsi, wrapAnsi } from './ansi.ts';
+import { C, FOLD_CLOSE, FOLD_OPEN, paint, REGION_CLOSE, REGION_OPEN, REGION_REPLACE_END, stripAnsi, wrapAnsi } from './ansi.ts';
 import { dispatchCommand, COMMANDS, type CommandContext } from './commands.ts';
 import { SessionStore } from '../harness/session.ts';
 import { createRenderer } from './render.ts';
@@ -64,42 +64,157 @@ export class Transcript {
     return { lines: this.wrapped, folds };
   }
 
+  /** Région remplaçable en cours (réponse textuelle du tour). */
+  private regionStart: number | null = null;
+  private replaceFrom: number | null = null;
+  private regions: { fromRaw: number; toRaw: number }[] = [];
+
   write(text: string): void {
     const last = this.raw[this.raw.length - 1];
     const parts = `${last.text}${text}`.split('\n');
     for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i];
-      // Lignes de contrôle de fold (y compris en première position).
-      const open = part.length > 2 && part.startsWith(FOLD_OPEN) && part.endsWith(FOLD_OPEN) ? part.slice(1, -1) : null;
-      const close = part.length > 2 && part.startsWith(FOLD_CLOSE) && part.endsWith(FOLD_CLOSE) ? part.slice(1, -1) : null;
-      if (open) {
-        this.openFolds.push({ id: open, startRaw: this.raw.length });
-        if (i === 0) {
-          this.raw[this.raw.length - 1] = { text: '', foldId: last.foldId };
-          this.rewrapFrom(this.raw.length - 1);
+      // Un part peut embarquer des marqueurs de contrôle n'importe où
+      // (ex: "texte\u0002r\u0002") : on découpe, le texte reste, le marqueur agit.
+      const segments = this.splitCtrl(parts[i]);
+      let headDone = false;
+      for (const seg of segments) {
+        const c0 = seg[0];
+        const isCtrl = seg !== '' && (c0 === FOLD_OPEN || c0 === FOLD_CLOSE || c0 === REGION_OPEN || c0 === REGION_CLOSE || c0 === REGION_REPLACE_END);
+        if (isCtrl) {
+          if (i === 0 && !headDone) {
+            this.raw[this.raw.length - 1] = { text: '', foldId: last.foldId };
+            this.rewrapFrom(this.raw.length - 1);
+            headDone = true;
+          }
+          this.applyCtrl(seg);
+          continue;
         }
-        continue;
-      }
-      if (close) {
-        const f = this.openFolds.pop();
-        if (f) this.foldsRaw.push({ id: f.id, fromRaw: f.startRaw, toRaw: this.raw.length });
-        if (i === 0) {
-          this.raw[this.raw.length - 1] = { text: '', foldId: last.foldId };
+        const foldId = this.openFolds.length > 0 ? this.openFolds[this.openFolds.length - 1].id : undefined;
+        if (i === 0 && !headDone) {
+          this.raw[this.raw.length - 1] = { text: seg, foldId: last.foldId ?? foldId };
           this.rewrapFrom(this.raw.length - 1);
+          headDone = true;
+        } else {
+          // Même vide : c'est une ligne vide légitime (entre deux \n).
+          this.raw.push({ text: seg, foldId });
+          this.wrapOfRaw.push(this.wrapped.length);
+          this.wrapped.push(...wrapAnsi(seg, this.width));
         }
-        continue;
-      }
-      const foldId = this.openFolds.length > 0 ? this.openFolds[this.openFolds.length - 1].id : undefined;
-      if (i === 0) {
-        // La première part remplace la queue de la dernière ligne brute.
-        this.raw[this.raw.length - 1] = { text: part, foldId: last.foldId ?? foldId };
-        this.rewrapFrom(this.raw.length - 1);
-      } else {
-        this.raw.push({ text: part, foldId });
-        this.wrapOfRaw.push(this.wrapped.length);
-        this.wrapped.push(...wrapAnsi(part, this.width));
       }
     }
+  }
+
+  /**
+   * Découpe une ligne en segments texte / marqueurs de contrôle. Un marqueur
+   * de fold est FOLD_OPEN/FOLD_CLOSE + id + le même délimiteur ; une région
+   * est un caractère seul (REGION_OPEN/CLOSE/REPLACE_END).
+   */
+  private splitCtrl(part: string): string[] {
+    if (part === '') return [''];
+    const out: string[] = [];
+    let buf = '';
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (ch === FOLD_OPEN || ch === FOLD_CLOSE) {
+        const end = part.indexOf(ch, i + 1);
+        if (end > i + 1) {
+          if (buf) {
+            out.push(buf);
+            buf = '';
+          }
+          out.push(part.slice(i, end + 1));
+          i = end;
+          continue;
+        }
+      }
+      if (ch === REGION_OPEN || ch === REGION_CLOSE || ch === REGION_REPLACE_END) {
+        if (buf) {
+          out.push(buf);
+          buf = '';
+        }
+        out.push(ch);
+        continue;
+      }
+      buf += ch;
+    }
+    if (buf) out.push(buf);
+    return out;
+  }
+
+  /** Traite un marqueur de contrôle extrait d'une ligne. */
+  private applyCtrl(seg: string): void {
+    if (seg === REGION_OPEN) {
+      this.regionStart = this.raw.length;
+      return;
+    }
+    if (seg === REGION_CLOSE) {
+      if (this.regionStart !== null) {
+        this.regions.push({ fromRaw: this.regionStart, toRaw: this.raw.length });
+        this.replaceFrom = this.raw.length;
+        this.regionStart = null;
+      }
+      return;
+    }
+    if (seg === REGION_REPLACE_END) {
+      this.applyReplace();
+      return;
+    }
+    const open = seg.startsWith(FOLD_OPEN) ? seg.slice(1, -1) : null;
+    const close = seg.startsWith(FOLD_CLOSE) ? seg.slice(1, -1) : null;
+    if (open) {
+      this.openFolds.push({ id: open, startRaw: this.raw.length });
+      return;
+    }
+    if (close) {
+      const f = this.openFolds.pop();
+      if (f) this.foldsRaw.push({ id: f.id, fromRaw: f.startRaw, toRaw: this.raw.length });
+    }
+  }
+
+  /** Remplace la région d'origine par le bloc de remplacement (markdown). */
+  private applyReplace(): void {
+    if (this.replaceFrom === null || this.regions.length === 0) return;
+    const region = this.regions[this.regions.length - 1];
+    const from = this.replaceFrom;
+    if (from >= this.raw.length) {
+      this.replaceFrom = null;
+      return;
+    }
+    const repl = this.raw.splice(from, this.raw.length - from);
+    const removed = region.toRaw - region.fromRaw;
+    this.raw.splice(region.fromRaw, removed, ...repl);
+    const delta = repl.length - removed;
+    for (const f of this.foldsRaw) {
+      if (f.fromRaw >= region.toRaw) {
+        f.fromRaw += delta;
+        f.toRaw += delta;
+      } else if (f.toRaw > region.fromRaw) {
+        // Le fold chevauche la région remplacée : on le tronque avant.
+        f.toRaw = region.fromRaw;
+      }
+    }
+    for (const f of this.openFolds) {
+      if (f.startRaw >= region.toRaw) f.startRaw += delta;
+      else if (f.startRaw > region.fromRaw) f.startRaw = region.fromRaw;
+    }
+    this.replaceFrom = null;
+    this.fullRebuild = true;
+  }
+
+  /** Étend une sélection (index wrapped) aux lignes wrappées des mêmes lignes brutes. */
+  expandSelection(from: number, to: number): { from: number; to: number } {
+    this.rebuildIfNeeded();
+    let fromRaw = 0;
+    let toRaw = this.raw.length - 1;
+    for (let r = 0; r < this.raw.length; r += 1) {
+      const w = this.wrapOfRaw[r];
+      const wEnd = r + 1 < this.raw.length ? this.wrapOfRaw[r + 1] : this.wrapped.length;
+      if (w <= from && from < wEnd) fromRaw = r;
+      if (w <= to && to < wEnd) toRaw = r;
+    }
+    const a = this.wrapOfRaw[fromRaw];
+    const b = toRaw + 1 < this.raw.length ? this.wrapOfRaw[toRaw + 1] : this.wrapped.length;
+    return { from: a, to: Math.max(0, b - 1) };
   }
 
   setWidth(width: number): void {
@@ -360,15 +475,16 @@ export async function startTui(opts: TuiOptions): Promise<void> {
         state.scroll = 0;
         return;
       case 'copy': {
-        // Sélection souris terminée : copie via OSC 52 (presse-papiers terminal).
+        // Sélection souris terminée : copie via OSC 52, élargie aux lignes
+        // logiques complètes. Le feedback va dans la barre d'état (notice),
+        // jamais dans le transcript.
         const sel = state.selection;
         if (sel) {
           const view = transcript.view();
-          const a = Math.min(sel.from, sel.to);
-          const b = Math.max(sel.from, sel.to);
-          const text = view.lines.slice(a, b + 1).map(stripAnsi).join('\n');
+          const exp = transcript.expandSelection(Math.min(sel.from, sel.to), Math.max(sel.from, sel.to));
+          const text = view.lines.slice(exp.from, exp.to + 1).map(stripAnsi).join('\n');
           screen.setClipboard(text);
-          transcript.write(`${paint(C.faint, `copié ${b - a + 1} ligne(s) dans le presse-papiers`)}\n`);
+          state.notice = { text: `copié ${exp.to - exp.from + 1} ligne(s) → presse-papiers`, until: Date.now() + 2500 };
         }
         requestFrame();
         return;

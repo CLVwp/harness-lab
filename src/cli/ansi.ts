@@ -47,6 +47,16 @@ export function paint(code: string, text: string, color = true): string {
 export const FOLD_OPEN = '\u0001';
 export const FOLD_CLOSE = '\u0002';
 
+/**
+ * Marqueurs de région remplaçable : le renderer entoure la réponse textuelle
+ * d'un tour entre REGION_OPEN et REGION_CLOSE ; si elle contient du markdown,
+ * le rendu suit entre REGION_CLOSE et REGION_REPLACE_END et le Transcript
+ * remplace le brut par le rendu (le bloc markdown "pop" à la place du texte).
+ */
+export const REGION_OPEN = '\u0003';
+export const REGION_CLOSE = '\u0004';
+export const REGION_REPLACE_END = '\u0005';
+
 /** Retire toutes les sequences SGR (pour copier du texte propre). */
 export function stripAnsi(text: string): string {
   return text.replace(/\u001B\[[0-9;]*m/g, '');

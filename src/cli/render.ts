@@ -7,7 +7,8 @@
  */
 
 import type { AgentEvent } from '../harness/agent.ts';
-import { C, FOLD_CLOSE, FOLD_OPEN, paint } from './ansi.ts';
+import { C, FOLD_CLOSE, FOLD_OPEN, paint, REGION_CLOSE, REGION_OPEN, REGION_REPLACE_END } from './ansi.ts';
+import { hasMarkdown, renderMarkdownAnsi } from './markdown.ts';
 
 export type Renderer = {
   handle(event: AgentEvent): void;
@@ -43,6 +44,10 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
   };
 
   let foldSeq = 0;
+  /** Texte accumulé du tour en cours, pour détecter le markdown à la fin. */
+  let turnText = '';
+  /** Une région remplaçable (réponse textuelle) est-elle ouverte ? */
+  let regionOpen = false;
 
   const ensureNewline = () => {
     if (reasoningOpen) {
@@ -57,6 +62,31 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     }
   };
 
+  /**
+   * Ouvre une région remplaçable avant le premier texte d'un tour : si la
+   * réponse contient du markdown, le Transcript remplacera le brut par le
+   * rendu (bloc dédié) à la fermeture de la région.
+   */
+  const maybeOpenRegion = () => {
+    if (regionOpen) return;
+    write(`${REGION_OPEN}\n`);
+    regionOpen = true;
+    turnText = '';
+  };
+
+  const closeRegion = () => {
+    if (!regionOpen) return;
+    regionOpen = false;
+    if (hasMarkdown(turnText)) {
+      write(`${REGION_CLOSE}\n`);
+      for (const line of renderMarkdownAnsi(turnText)) write(`${line}\n`);
+      write(`${REGION_REPLACE_END}\n`);
+    } else {
+      write(`${REGION_CLOSE}\n`);
+    }
+    turnText = '';
+  };
+
   return {
     flushLine: ensureNewline,
 
@@ -67,10 +97,9 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           break;
 
         case 'text':
-          if (reasoningOpen) {
-            write('\n');
-            reasoningOpen = false;
-          }
+          if (reasoningOpen) ensureNewline(); // ferme aussi le fold de reflexion
+          maybeOpenRegion();
+          turnText += event.delta;
           write(event.delta);
           midLine = !event.delta.endsWith('\n');
           break;
@@ -89,6 +118,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
 
         case 'tool_request': {
           if (quiet) break;
+          closeRegion();
           ensureNewline();
           // Signature : fleche accent + nom d'outil en gras, args en dim.
           write(`${accent('\u25B8')} ${bold(event.call.name)} ${dim(`(${summarizeArgs(event.args)})`)}\n`);
@@ -118,6 +148,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
         }
 
         case 'notice': {
+          closeRegion();
           ensureNewline();
           const prefix = event.level === 'error' ? errC('!') : event.level === 'warn' ? warnC('!') : dim('\u00B7');
           write(`${prefix} ${event.level === 'info' ? dim(event.text) : event.text}\n`);
@@ -126,6 +157,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
 
         case 'context': {
           if (quiet) break;
+          closeRegion();
           ensureNewline();
           const bits = [`${event.beforeTokens} \u2192 ${event.afterTokens} tokens`];
           if (event.truncatedToolResults) bits.push(`${event.truncatedToolResults} resultat(s) tronques`);
@@ -141,6 +173,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
         }
 
         case 'done':
+          closeRegion();
           ensureNewline();
           break;
       }

@@ -145,11 +145,12 @@ function matchMouse(chunk: string, i: number): { key: Key; length: number } | nu
   const length = m[0].length;
   if (button === 64) return { key: { name: 'wheel', direction: 'up' }, length };
   if (button === 65) return { key: { name: 'wheel', direction: 'down' }, length };
-  // Bit 3 (32) = déplacement bouton enfoncé : c'est un drag (sélection souris).
-  if ((button & 32) !== 0 && (button & 3) === 0) return { key: { name: 'drag', x, y }, length };
-  // Relâché (M) bouton 0 = fin de clic : après un drag, on copie la sélection.
-  if (release && (button & 3) === 0) return { key: { name: 'mouseup', x, y }, length };
-  if (release) return { key: { name: 'other' }, length };
+  // Bit 5 (32) = déplacement bouton enfoncé : drag, quel que soit le bouton
+  // (certains terminaux envoient 35 = 32+3, d'où le test du bit seul).
+  if ((button & 32) !== 0) return { key: { name: 'drag', x, y }, length };
+  // Relâché (M) = fin de clic : après un drag, on copie la sélection.
+  if (release) return { key: { name: 'mouseup', x, y }, length };
+  // Press bouton gauche = clic.
   if ((button & 3) === 0) return { key: { name: 'click', x, y }, length };
   return { key: { name: 'other' }, length };
 }
