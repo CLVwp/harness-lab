@@ -119,5 +119,9 @@ export function buildProvider(cfg: AppConfig): Provider {
     apiKey: cfg.apiKey,
     temperature: cfg.temperature,
     think: cfg.think,
+    // Ollama sert num_ctx=4096 par defaut, meme si le modele annonce 256k :
+    // on demande explicitement la fenetre correspondant au budget du harness
+    // (contexte max envoye + reserve de sortie tient dans contextBudget).
+    numCtx: cfg.providerId === 'ollama' ? cfg.contextBudget : undefined,
   });
 }

@@ -19,6 +19,8 @@ export type ProviderConfig = {
   temperature?: number;
   /** Desactiver/forcer la reflexion des modeles qui en ont un. */
   think?: boolean;
+  /** Ollama uniquement : num_ctx envoyé par requête (fenetre reelle allouée). */
+  numCtx?: number;
 };
 
 export function createProvider(cfg: ProviderConfig): Provider {
@@ -29,6 +31,7 @@ export function createProvider(cfg: ProviderConfig): Provider {
         baseUrl: cfg.baseUrl,
         temperature: cfg.temperature,
         think: cfg.think,
+        numCtx: cfg.numCtx,
       });
     case 'openai':
       return createOpenAIProvider({

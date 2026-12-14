@@ -75,6 +75,13 @@ export function createOllamaProvider(opts: {
    * une reponse vide avec done_reason=length.
    */
   think?: boolean;
+  /**
+   * Envoyé comme `options.num_ctx` dans chaque requête : la fenetre REELLE
+   * allouée par Ollama. Par défaut Ollama sert num_ctx=4096 même si le modèle
+   * annonce 256k — sans ça, toute requête au-delà de 4096 échoue. Le harness
+   * passe son contextBudget (contexte max envoyé + réserve de sortie).
+   */
+  numCtx?: number;
 }): Provider {
   const baseUrl = (opts.baseUrl ?? 'http://localhost:11434').replace(/\/+$/, '');
   const defaultModel = opts.model ?? 'qwen3.5:9b-q4_K_M';
@@ -95,6 +102,7 @@ export function createOllamaProvider(opts: {
       const temperature = req.temperature ?? opts.temperature;
       if (temperature !== undefined) options.temperature = temperature;
       if (req.maxOutputTokens !== undefined) options.num_predict = req.maxOutputTokens;
+      if (opts.numCtx !== undefined) options.num_ctx = opts.numCtx;
       if (Object.keys(options).length > 0) body.options = options;
 
       const timeout = AbortSignal.timeout(opts.idleTimeoutMs ?? 120_000);
