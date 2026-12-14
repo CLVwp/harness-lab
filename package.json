@@ -1,9 +1,31 @@
 {
   "name": "harness-lab",
-  "version": "0.1.0",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Agent de code open source en couches, zéro dépendance. Node 22.18+ exécute le TypeScript nativement. Ollama en local ou toute API compatible OpenAI.",
+  "license": "Apache-2.0",
+  "author": "Clément (CLVwp)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CLVwp/harness-lab.git"
+  },
+  "homepage": "https://github.com/CLVwp/harness-lab",
+  "bugs": {
+    "url": "https://github.com/CLVwp/harness-lab/issues"
+  },
+  "keywords": [
+    "llm",
+    "agent",
+    "coding-agent",
+    "harness",
+    "ollama",
+    "openai",
+    "typescript",
+    "nodejs",
+    "zero-dependencies",
+    "tui"
+  ],
+  "private": false,
   "type": "module",
-  "description": "Apprendre a construire un harness d'agent de code autour d'un provider d'inference",
   "engines": {
     "node": ">=22.18"
   },

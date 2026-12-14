@@ -1,42 +1,72 @@
 # harness-lab
 
-Un harness d'agent de code, construit **par couches**, pour comprendre ce qu'il y a
-vraiment dans Vibe / Claude Code / opencode : parler à un provider d'inférence,
-normaliser son flux, lui donner des outils, boucler, tenir le contexte, survivre
-aux erreurs, persister, et demander la permission avant d'écrire.
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A522.18-339933.svg)](https://nodejs.org)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)]()
 
-Aucune dépendance npm. Node 22.18+ suffit (types TypeScript exécutés nativement).
+**Un agent de code open source, construit en couches, zéro dépendance npm.**
 
-## Démarrage immédiat (hors ligne, sans modèle)
+Node 22.18+ exécute le TypeScript nativement : clone, lance, c'est parti.
+
+harness-lab transforme un simple modèle d'inférence (`messages -> texte`) en
+collaborateur de code : protocole provider normalisé, outils avec permissions,
+boucle agent, gestion du contexte et des sessions, retries, TUI. Il tourne en
+local avec **Ollama** ou avec **n'importe quelle API compatible OpenAI**.
 
 ```bash
-node demos/05-boucle.ts
+git clone https://github.com/CLVwp/harness-lab.git
+cd harness-lab
+node demos/05-boucle.ts    # démo hors ligne, sans modèle (provider mock)
+npm start                  # REPL interactif (TUI) avec Ollama
 ```
-
-Un provider `mock` scripte un scénario : vous voyez la boucle complète
-(appel → outil → résultat → nouvel appel) sans réseau. C'est aussi ce qui rend
-les 108 tests reproductibles.
 
 ## Démarrage avec un vrai modèle
 
-Avec Ollama (local, gratuit) :
+### Ollama (local, gratuit)
 
 ```bash
 ollama serve                     # si pas déjà lancé
-ollama pull qwen2.5:7b           # un modèle "tools" (voir `ollama show <model>`)
+ollama pull qwen3.5:9b-q8_0     # un modèle "tools" (voir `ollama show <model>`)
 cp .env.example .env             # puis adapter HARNESS_MODEL
 npm start
 ```
 
-Avec un endpoint compatible OpenAI (Mistral, vLLM, Groq, OpenAI, Ollama `/v1`) :
+### API externe compatible OpenAI
+
+Un seul provider (`openai`) couvre tous les endpoints au format
+`POST {baseUrl}/chat/completions` — il suffit de changer l'URL, le modèle et
+la clé :
+
+| Provider | `--base-url` | Exemple de modèle |
+|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| Mistral | `https://api.mistral.ai/v1` | `mistral-large-latest` |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
+| Z.AI (GLM) | `https://api.z.ai/api/coding/paas/v4` | `glm-4.7` |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3-flash-preview` |
+| Anthropic (endpoint compat) | `https://api.anthropic.com/v1/` | `claude-sonnet-4-5` |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` |
+| Ollama `/v1` | `http://localhost:11434/v1` | au choix |
+| vLLM / LM Studio local | `http://localhost:1234/v1` | au choix |
 
 ```bash
-node src/main.ts \
-  --provider openai \
-  --base-url http://localhost:11434/v1 \
-  --api-key ollama \
-  --model qwen2.5:7b
+node src/main.ts --provider openai \
+  --base-url https://api.deepseek.com/v1 \
+  --model deepseek-chat \
+  --api-key "$DEEPSEEK_API_KEY"
 ```
+
+Ou via `.env` (chargé nativement par Node, aucune dépendance) :
+
+```bash
+HARNESS_PROVIDER=openai
+OPENAI_BASE_URL=https://api.deepseek.com/v1
+OPENAI_MODEL=deepseek-chat
+OPENAI_API_KEY=sk-...
+```
+
+> La clé est toujours lue dans `OPENAI_API_KEY` (ou `--api-key`), quel que soit
+> le fournisseur : mettez-y la clé du provider choisi.
 
 Mode non interactif (comme `claude -p`) :
 
@@ -169,3 +199,8 @@ d'affirmer un faux négatif.
 Un GGUF mal quantifié peut produire deux tokens puis s'arrêter. Si les réponses
 sont absurdes, testez le provider en direct (`curl`), puis `demos/01-http-brut.ts`,
 avant de suspecter le harness.
+
+## Licence
+
+[Apache-2.0](LICENSE) © 2026 Clément (CLVwp). Utilisation, modification et
+redistribution libres, y compris commerciale, avec préservation des notices.
