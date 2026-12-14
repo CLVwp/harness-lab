@@ -26,8 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # Versions épinglées à la volée (--no-save, rien n'est ajouté au repo) :
-      # typescript@latest (v7) casse le chargement de tsconfig (TS5112), et
-      # @types/node est requis par "types": ["node"] du tsconfig.
-      - run: npm install --no-save @types/node@22 typescript@5 --no-audit --no-fund
-      - run: npx --yes -p typescript@5 tsc --noEmit
+      # Dernières versions à la volée (--no-save : rien n'est ajouté au repo).
+      # Forme `-p typescript tsc` et pas `npx typescript tsc` : la forme courte
+      # fait passer "tsc" comme un fichier à TS 7, d'où TS5112.
+      - run: npm install --no-save typescript @types/node --no-audit --no-fund
+      - run: npx --yes -p typescript tsc --noEmit
