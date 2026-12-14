@@ -1,0 +1,267 @@
+AUDIT TECHNIQUE — harness-lab / AI_learning                         14 décembre 2026
+Base : main, 445aecf330d23838d34f4488f21420ad3902d19d
+
+1. CONCLUSION
+
+Le défaut qui affecte le plus directement les utilisateurs concerne la sauvegarde.
+Une session pouvait exister sur disque sans contenir la réponse reçue. Le test
+du moteur comptait les fichiers, pas les messages. La sauvegarde passe désormais
+par une sortie commune à tous les tours et le test vérifie ce qui a été écrit.
+
+Autre régression : la migration Rust a perdu une règle introduite en TypeScript
+par 3192128. /clear et /compact pouvaient enregistrer les instructions système.
+Le stockage les exclut maintenant. La correction ne supprime pas rétroactivement
+les données d'anciens journaux : ils ne sont modifiés qu'en cas de réécriture.
+
+Bilan : 14 fichiers du projet modifiés par cette intervention, ce rapport ajouté,
+5 nouveaux tests et plusieurs scénarios renforcés. Aucun ajout de bibliothèque.
+Contrôles avant publication : 141 tests réussis, Clippy sans avertissement
+et formatage conforme. Voir § 6 pour les limites de la validation.
+
+2. PÉRIMÈTRE ET MÉTHODE
+
+• Dépôt non superficiel : 50 fichiers suivis au départ, dont 39 fichiers Rust.
+  Workspace édition 2024 : harness-core, harness, harness-tui. main a 24 commits
+  et compte 5 commits d'avance sur la référence locale origin/main.
+• Historique disponible : 29 commits par les références, 3 de plus par les
+  reflogs, 11 autres objets commit liés à d'anciens travaux temporaires. Total :
+  43 commits, 187 arbres, 294 objets de contenu. 165 chemins distincts dans
+  les changements recensés, renommages et anciens dossiers compris.
+• Inventaire de tous les commits locaux : parents, dates, chemins, statistiques,
+  comparaison de variantes et lecture ciblée de changements. Pas de relecture
+  ligne par ligne de chaque révision ni d'exécution des versions historiques.
+  Aucun accès au serveur Git : les objets absents de cette copie ou déjà purgés
+  ne peuvent pas être évalués.
+• Revue ciblée du flux CLI → configuration → moteur → agent → stockage → TUI,
+  du contexte, de la compaction, des retries, du transport, de l'exécution shell,
+  des conventions, des tests, de la CI et de la documentation.
+• Avant intervention : crates/tui/src/perf.rs modifié et TODO.md non suivi.
+  Les deux ont été préservés. Le premier point de TODO.md a motivé la correction
+  de /clear. Les demandes de refonte visuelle et de navigation restent ouvertes.
+• Recherche par motifs sur les 294 contenus : aucune correspondance pour les
+  formats recherchés (clés sk- longues, certains jetons GitHub, identifiants
+  AKIA et en-têtes de clés privées). Aucun .env réel ni journal .jsonl repéré
+  dans les chemins historiques examinés. Cette recherche ne couvre ni tous les
+  formats de secrets ni les fichiers privés ignorés. Aucun secret testé en ligne.
+
+3. CONSTATS ET CORRECTIONS APPLIQUÉES
+
+Sessions et conservation des données
+
+01  crates/harness/src/agent.rs — Agent::send
+    Le retour Completed précédait flush() en l'absence d'outil. Même problème
+    pour plusieurs erreurs et interruptions. Ajout d'une sortie commune après
+    run_turn, maintien des sauvegardes après les étapes d'outils et émission
+    d'un avertissement si l'écriture échoue. La version -p en bénéficie aussi.
+
+02  crates/harness/src/session.rs — flush, rewrite
+    Le tampon était retiré avant l'ouverture du fichier. Une erreur le perdait.
+    Le nouveau tampon conserve les octets non écrits, y compris après écriture
+    partielle. Pas de recréation d'un journal sans métadonnées. Une réécriture
+    réussie invalide les événements en attente déjà remplacés.
+
+03  session.rs — open, inspect
+    Après une coupure, le nouvel événement pouvait se coller au fragment JSON
+    précédent. Une coupure UTF-8 pouvait également empêcher toute lecture.
+    Décodage ligne par ligne à partir des octets ; séparation du prochain ajout
+    si le fichier ne finit pas par un saut de ligne. L'original reste intact
+    à l'ouverture. Une ligne invalide reste ignorée, elle n'est pas reconstruite.
+
+04  session.rs — create, list, open
+    Création exclusive du fichier pour éviter d'écraser un identifiant existant.
+    Erreur de sérialisation des métadonnées propagée. Refus des identifiants
+    vides ou contenant des séparateurs de chemin ou « : ». La liste exige que
+    le nom de fichier corresponde à l'identifiant annoncé par les métadonnées.
+    Les journaux renommés manuellement peuvent donc disparaître de la liste.
+
+05  session.rs et agent.rs — messages système
+    Filtrage à l'ajout, à la réécriture et à la réouverture. set_history conserve
+    le prompt courant et écarte les prompts entrants : /compact renvoyait déjà
+    le système et le réinsérait auparavant une deuxième fois.
+
+06  crates/harness/src/compaction.rs et crates/tui/src/commands.rs
+    Un résumé blanc remplaçait les anciens tours par « (resume vide) ». Cette
+    réponse provoque désormais une erreur. La consommation d'une compaction
+    réussie est comptée. Une erreur de réécriture est affichée avant tout
+    remplacement de l'historique actif.
+
+Interface et commandes
+
+07  crates/tui/src/{commands,engine,main,app,transcript}.rs — /clear
+    La commande renvoyait du texte sans vider la vue. Après succès sur disque,
+    un événement dédié réinitialise transcript, blocs, sélection, défilement,
+    historique de saisie et durée précédente. Le texte en attente dans la boucle
+    d'affichage est aussi vidé. La largeur, la configuration, les compteurs,
+    les notes et le journal bash sont conservés. Une erreur laisse la conversation
+    accessible. /clear n'est pas une suppression intégrale du fichier de session.
+
+08  commands.rs — /resume
+    Un préfixe ambigu ouvrait la première session trouvée. Priorité à l'identifiant
+    exact, sinon préfixe unique exigé. --no-session empêchait la reprise initiale
+    mais pas la reprise interactive ; les deux voies respectent désormais l'option.
+
+09  agent.rs — Ctrl+C
+    Le drapeau restait actif après une annulation. Il est réarmé à la fin du
+    tour. Le flux consulte le drapeau à chaque événement et l'agent distingue
+    l'interruption d'une réponse terminée, même si le transport retourne Ok.
+    Un appel HTTP bloqué sans événement peut encore attendre son délai limite.
+
+10  commands.rs — /ssd
+    Sous Linux, le chemin du projet était inséré dans une chaîne de commande.
+    Utilisation de « df -P . » : run_shell définit déjà le répertoire de travail.
+    Les caractères particuliers du chemin ne sont plus interprétés par le shell.
+
+Configuration, dépendances et documentation
+
+11  crates/tui/src/{cli,config}.rs
+    --provider modifiait le nom après lecture du modèle et de l'URL spécifiques
+    à l'ancien provider. --cwd arrivait après le calcul du dossier des sessions.
+    La résolution des valeurs dérivées tient maintenant compte des deux options.
+    Le modèle générique HARNESS_MODEL et HARNESS_SESSION_DIR restent des choix
+    explicites. Les options de la CLI ont priorité, quel que soit leur ordre.
+
+12  cli.rs — limites
+    Refus des limites CLI nulles. Le budget doit laisser au moins 1 000 tokens
+    après la réserve, conformément au plancher de l'agent. Si la fenêtre Ollama
+    est explicitement configurée, elle doit dépasser le budget total.
+
+13  .env.example, README.md, commands.rs
+    L'exemple reprenait des options TypeScript ignorées en Rust : plafond global
+    HARNESS_TOKEN_BUDGET et cinq paramètres de garde-fou disque. Retrait de ces
+    promesses, correction de /io dans l'aide et ajout des vraies limites de sortie.
+    En Rust, options.num_ctx vient de OLLAMA_CONTEXT_LENGTH. Exemple : fenêtre
+    32 768, budget total 30 000, réserve 4 096, entrée estimée 25 904 tokens.
+    Sans variable, la fenêtre effective dépend d'Ollama. Le README annonçait
+    97 tests contre 136 annotations #[test] avant les changements. Suppression
+    des totaux figés ; précisions sur /clear, --no-session et l'annulation.
+
+14  Cargo.toml, crates/tui/Cargo.toml
+    ratatui était déclaré dans le crate malgré la convention du workspace.
+    Déclaration centralisée, version 0.29 conservée, Cargo.lock inchangé.
+
+4. OPTIMISATIONS ET TESTS AJOUTÉS
+
+• SessionStore::list ne charge plus chaque conversation entière pour lire ses
+  métadonnées. Lecture tamponnée de la première ligne. inspect parcourt encore
+  le contenu complet pour calculer le nombre de messages et l'aperçu.
+• Agent::new déplace prompt et messages au lieu de cloner chaque contenu.
+  set_history conserve la première entrée en place. append_message sérialise
+  puis déplace le message dans le cache. Le moteur évite de réinstaller la même
+  session et de filtrer une deuxième fois le résultat de SessionStore::open.
+• Ctrl+U et Ctrl+W évitent les vecteurs temporaires ; le mode -p déplace le
+  prompt déjà possédé. Les gains sont structurels, sans chronométrage ici.
+  Les temps de perf.rs proviennent du travail préexistant, pas de cet audit.
+
+Nouveaux tests (141 annotations #[test] au total après modification) :
+  failed_flush_preserves_pending_messages : écriture impossible, puis reprise.
+  replacing_history_keeps_only_the_current_system_prompt : prompt unique.
+  clear_resets_view_and_input_history : saisie, sélection et transcript.
+  clear_only_resets_history_after_a_successful_rewrite : échec simulé puis succès.
+  cli_overrides_are_order_independent : options explicites et limites invalides.
+Scénarios renforcés : tour suivant une interruption, contenu réellement écrit
+par le moteur mock, identifiant hors dossier, reprise après coupure UTF-8,
+réécriture sans ancien tampon ni système, refus du résumé vide.
+
+5. HISTORIQUE LOCAL — REPÈRES ET ÉCARTS
+
+03/12/2026
+  9c6df9e  Base TypeScript en couches.
+  3192128  Exclusion du système des journaux, règle retrouvée au point 05.
+  1fc3778  Permissions à chaud et statut.
+  660cc71  TUI, palette, souris, écran alternatif.
+  5a70871  Sondage et cache de l'environnement.
+  ed31a28  Distinction Linux/macOS.
+
+14/12/2026
+  08c8e34  Licence Apache-2.0 et présentation publique.
+  aecb48a  Compteur disque et limites d'écriture TS, absents du port Rust.
+  8b6aa8c  Ajustement des valeurs d'environnement.
+  57a5729  Journal des commandes et /bash, toujours présents.
+  2435064  Réglages du modèle Qwen.
+  518ca19  CI de test et vérification de types.
+  7503c2d  num_ctx lié au budget en TS ; contrat Rust différent, voir point 13.
+  c7e021f  Suppression d'un fichier de règles devenu obsolète.
+  49ab739  Refonte visuelle sur la branche de travail.
+  5687fdf  Typage strict et CI.
+  4debcf2  Ajustement de test pour les chemins Windows.
+  d1bb5bc  TypeScript récent et prise en compte des plateformes.
+  9a88276  Intégration de la PR 1. Même arbre Git que d1bb5bc (0b3c1855),
+           malgré deux lignées de commits : ne pas compter ces travaux deux fois.
+  605f114  Presse-papiers, blocs et sessions.
+  6524ce1  Corrections de sélection et de rendu.
+  85b3bb5  Migration Rust sous rust/, ancêtre commun à main et archive/ts.
+  928deea  Pointe archive/ts : évolution de l'ancienne TUI. L'archive conserve
+           aussi le prototype Rust, 8 démos, 13 fiches et 15 fichiers de tests.
+  61d7b4f  Passage de main au Rust ; pointe locale de origin/main.
+  1562d20  Restauration du terminal, focus, curseur et panique.
+  3e0b74d  Formalisation du cycle de vie du terminal dans AGENTS.md.
+  9c7ad59  Suppression d'un double affichage de la demande d'approbation.
+  809848b  Audit antérieur : conversions, clones, gestion des erreurs et lints.
+  445aecf  Palette / et @, attente, diffs, consommation, durée, rendu incrémental.
+
+Reflog uniquement : 21b005d diffère de d1bb5bc dans platform.ts ; b222555
+diffère de 85b3bb5 dans rust/crates/tui/src/main.rs ; 3d2e540 diffère de
+445aecf dans ui.rs. Il s'agit de variantes et non de fonctionnalités additionnelles.
+
+Autres objets retrouvés par fsck : cinq anciens états de travail et leurs parents
+d'index (2f48510/86cac5e, a2a30da/7c73c22, 85ac055/d155994, e640278/0379882,
+d0e22e8/f53b389) et l'état de fichiers non suivis 5aa97ec (licence, module et
+test I/O TS). Trois arbres isolés : 2894f16, 5ce5257, 6e0d4ec. Leur présence
+n'indique pas une corruption. Aucun objet restauré ni supprimé.
+
+6. VÉRIFICATIONS ET SUITES À DONNER
+
+Réussis :
+  git fsck --full --no-progress --no-dangling : aucune erreur d'intégrité.
+  cargo metadata --offline --locked --format-version 1 : 184 paquets résolus,
+  dont les trois crates du workspace. Ce contrôle ne compile pas le projet.
+  cargo fmt --check : conforme.
+  git diff --check : conforme avec la configuration du dépôt. Git avertit
+  des conversions LF/CRLF sur Windows. Forcer autocrlf=false fait ressortir
+  les CRLF comme espaces en fin de ligne, notamment dans les deux exemples
+  de fichiers mixtes .env.example et Cargo.toml.
+
+Contrôles locaux avant publication sous Windows, hors Docker :
+  cargo test --offline --locked : 71 harness, 18 core, 52 TUI ; 0 échec, 0 ignoré.
+  cargo clippy --offline --all-targets --locked -- -D warnings : réussi.
+  cargo fmt --check : réussi.
+Le moteur Docker Desktop Linux était inaccessible. Aucun fournisseur réel
+contacté, aucun essai interactif Windows/Linux/macOS ni benchmark en release.
+La revue de sécurité est partielle : pas de validation indépendante, de contrôle
+d'avis de sécurité des dépendances ou de test dynamique. Aucun registre de
+couverture d'audit antérieur trouvé dans le répertoire local d'audit.
+
+Contrôle manuel conseillé après compilation, dans un dossier de test vide :
+  1. Lancer avec --provider mock. Envoyer un message puis quitter après réponse.
+     Vérifier les deux messages sur disque, sans enregistrement de rôle système.
+  2. Reprendre cette session, envoyer /clear, vérifier le transcript vide,
+     la flèche Haut et /context. Relancer : aucun ancien tour ne doit revenir.
+  3. Avec deux sessions, essayer un préfixe commun puis un identifiant exact.
+     Vérifier que --no-session interdit la reprise par /resume.
+
+Points ouverts, par ordre de traitement proposé :
+  A. session.rs : aucune coordination entre deux processus sur le même fichier,
+     temporaire de réécriture partagé, pas de sync_all. Une ligne JSON invalide
+     au milieu du journal reste ignorée. Distinguer une corruption interne d'une
+     fin tronquée et tester la reprise avec deux écrivains avant usage simultané.
+  B. tools/bash.rs : stdout et stderr sont chargés en entier avant la troncature.
+     Prévoir des lecteurs qui continuent à vider les canaux mais bornent le texte
+     conservé. Vérifier séparément la fin des sous-processus après annulation.
+  C. providers/http.rs : délai global malgré le nom idle_timeout_ms, nouveau
+     client à chaque requête, ligne et corps d'erreur sans limite explicite.
+     Tester les flux longs et les réponses volumineuses sur fixtures locales.
+  D. engine.rs : run_once ignore la raison finale pour le code de sortie ;
+     un script ne distingue pas toujours un échec du modèle d'un succès.
+     try_recv confond canal vide et moteur déconnecté. Tester les deux cas.
+  E. config.rs : mode implicite Accept (écritures de fichiers autorisées).
+     Documenter ce choix et décider du comportement voulu en cas de faute dans
+     HARNESS_MODE. Le budget de sortie réservé n'est pas un plafond garanti.
+  F. retry.rs : le calcul accepte une valeur aléatoire, mais les appels observés
+     passent 0,5. Le délai est déterministe. Mention « full jitter » corrigée
+     dans le README ; décider si une variation aléatoire serait utile.
+     agent.rs : le test nommé stop_reason_length utilise une réponse mock normale,
+     sans simuler réellement une coupure par limite de tokens.
+  G. La CI cible Ubuntu. Ajouter un passage Windows pour les chemins, les
+     sessions et le terminal. Évaluer les demandes de contraste et de navigation
+     de TODO.md avec un essai interactif. Les fonctionnalités TS non portées
+     (garde-fou disque notamment) restent des décisions produit à prendre.

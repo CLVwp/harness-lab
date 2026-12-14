@@ -50,11 +50,12 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 impl AppConfig {
-    pub fn from_env() -> Self {
-        let id = env_string("HARNESS_PROVIDER")
-            .and_then(|value| ProviderId::parse(&value))
+    pub fn from_env(provider_override: Option<ProviderId>, cwd: Option<PathBuf>) -> Self {
+        let id = provider_override
+            .or_else(|| env_string("HARNESS_PROVIDER").and_then(|value| ProviderId::parse(&value)))
             .unwrap_or(ProviderId::Ollama);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd =
+            cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let model = env_string("HARNESS_MODEL").or_else(|| match id {
             ProviderId::Ollama => env_string("OLLAMA_MODEL"),
             ProviderId::OpenAI => env_string("OPENAI_MODEL"),

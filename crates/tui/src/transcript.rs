@@ -82,6 +82,10 @@ impl Transcript {
         t
     }
 
+    pub fn clear(&mut self) {
+        *self = Self::new(self.width);
+    }
+
     /// Ajoute du texte (peut contenir des `\n`) a la fin du transcript.
     pub fn push(&mut self, text: &str) {
         // Un caractere de controle qui passe (retour chariot d'un outil, cloche,

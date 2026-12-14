@@ -47,7 +47,7 @@ fn main() {
         println!("{}", cli::HELP);
         return;
     }
-    if let Some(prompt) = cli.prompt.clone() {
+    if let Some(prompt) = cli.prompt {
         engine::run_once(&cli.cfg, &prompt);
         return;
     }
@@ -105,6 +105,10 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
             dirty = true;
             match message {
                 Out::Text(delta) => text.push_str(&delta),
+                Out::Clear => {
+                    text.clear();
+                    app.clear_conversation();
+                }
                 Out::Line(line) => {
                     if !text.is_empty() {
                         app.push_line(&text);

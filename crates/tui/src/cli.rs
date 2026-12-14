@@ -49,7 +49,16 @@ fn value(args: &[String], index: &mut usize, name: &str) -> Result<String, Strin
 /// Analyse les arguments. Renvoie `Err` avec un message court : l'utilisateur
 /// n'a pas besoin d'une trace, juste de la faute de frappe.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    let mut cfg = AppConfig::from_env();
+    // Resoudre le provider et la racine avant leurs valeurs derivees
+    // (URL, modele et repertoire des sessions), quel que soit l'ordre des options.
+    let mut provider = None;
+    let mut cwd = None;
+    let mut model = None;
+    let mut base_url = None;
+    let mut api_key = None;
+    let mut session = None;
+    let mut max_steps = None;
+    let mut context_budget = None;
     let mut prompt = None;
     let mut help = false;
     let mut no_session = false;
@@ -63,28 +72,32 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "-p" | "--print" => prompt = Some(value(args, &mut index, arg)?),
             "--provider" => {
                 let raw = value(args, &mut index, arg)?;
-                cfg.provider.id = ProviderId::parse(&raw)
-                    .ok_or_else(|| format!("provider inconnu: {raw} (ollama, openai, mock)"))?;
+                provider =
+                    Some(ProviderId::parse(&raw).ok_or_else(|| {
+                        format!("provider inconnu: {raw} (ollama, openai, mock)")
+                    })?);
             }
-            "--model" => cfg.provider.model = Some(value(args, &mut index, arg)?),
-            "--base-url" => cfg.provider.base_url = Some(value(args, &mut index, arg)?),
-            "--api-key" => cfg.provider.api_key = Some(value(args, &mut index, arg)?),
-            "--resume" => cfg.session = Some(value(args, &mut index, arg)?),
+            "--model" => model = Some(value(args, &mut index, arg)?),
+            "--base-url" => base_url = Some(value(args, &mut index, arg)?),
+            "--api-key" => api_key = Some(value(args, &mut index, arg)?),
+            "--resume" => session = Some(value(args, &mut index, arg)?),
             "--cwd" => {
                 let dir = PathBuf::from(value(args, &mut index, arg)?);
                 if !dir.is_dir() {
                     return Err(format!("{} n'est pas un dossier", dir.display()));
                 }
-                cfg.cwd = dir;
+                cwd = Some(dir);
             }
             // `try_from` : un `--max-steps` a 2^40 tient dans un `u64` mais pas
             // dans un `usize` 32 bits, et une troncature donnerait une limite
             // absurde sans le dire.
             "--max-steps" => {
-                cfg.max_steps = usize::try_from(number(args, &mut index, arg)?)
-                    .map_err(|_| format!("{arg} depasse la taille d'un usize"))?;
+                max_steps = Some(
+                    usize::try_from(number(args, &mut index, arg)?)
+                        .map_err(|_| format!("{arg} depasse la taille d'un usize"))?,
+                );
             }
-            "--context-budget" => cfg.context_budget = number(args, &mut index, arg)?,
+            "--context-budget" => context_budget = Some(number(args, &mut index, arg)?),
             "--mode" => {
                 let raw = value(args, &mut index, arg)?;
                 mode_override = Some(PermissionMode::parse(&raw).ok_or_else(|| {
@@ -99,8 +112,25 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         index += 1;
     }
 
-    if let Some(mode) = mode_override {
-        cfg.mode = mode;
+    let mut cfg = AppConfig::from_env(provider, cwd);
+    cfg.provider.model = model.or(cfg.provider.model);
+    cfg.provider.base_url = base_url.or(cfg.provider.base_url);
+    cfg.provider.api_key = api_key.or(cfg.provider.api_key);
+    cfg.session = session.or(cfg.session);
+    cfg.max_steps = max_steps.unwrap_or(cfg.max_steps);
+    cfg.context_budget = context_budget.unwrap_or(cfg.context_budget);
+    cfg.mode = mode_override.unwrap_or(cfg.mode);
+    if !help && cfg.context_budget.saturating_sub(cfg.reserve_output) < 1000 {
+        return Err("budget insuffisant : prevoir la reserve de sortie + 1000 tokens".into());
+    }
+    if !help
+        && cfg.provider.id == ProviderId::Ollama
+        && cfg
+            .provider
+            .num_ctx
+            .is_some_and(|n| n <= cfg.context_budget)
+    {
+        return Err("OLLAMA_CONTEXT_LENGTH doit depasser le budget de contexte".into());
     }
     if no_session {
         cfg.session = None;
@@ -112,7 +142,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 fn number(args: &[String], index: &mut usize, name: &str) -> Result<u64, String> {
     let raw = value(args, index, name)?;
     raw.parse::<u64>()
-        .map_err(|_| format!("{name} attend un nombre, pas {raw}"))
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("{name} attend un entier positif, pas {raw}"))
 }
 
 #[cfg(test)]
@@ -142,6 +174,15 @@ mod tests {
 
         let long = parse(&args(&["--print", "x", "--read-only"])).expect("arguments valides");
         assert_eq!(long.cfg.mode, PermissionMode::ReadOnly);
+    }
+
+    #[test]
+    fn cli_overrides_are_order_independent() {
+        let cli = parse(&args(&["--model", "local", "--provider", "mock"])).unwrap();
+        assert_eq!(cli.cfg.provider.model.as_deref(), Some("local"));
+        assert!(cli.cfg.provider.base_url.is_none());
+        assert!(parse(&args(&["--max-steps", "0"])).is_err());
+        assert!(parse(&args(&["--context-budget", "999"])).is_err());
     }
 
     #[test]

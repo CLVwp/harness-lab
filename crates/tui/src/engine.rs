@@ -18,7 +18,7 @@ use harness::session::SessionStore;
 use harness::tokens::estimate_conversation_tokens;
 use harness::tools::{ToolRegistry, default_tools};
 use harness_core::providers::create_provider;
-use harness_core::types::{Message, Provider, Role};
+use harness_core::types::Provider;
 use std::io;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -40,6 +40,7 @@ pub enum Out {
     Text(String),
     /// Ligne systeme deja mise en forme (finit par un saut de ligne).
     Line(String),
+    Clear,
     /// Message ephemere pour la barre d'etat.
     Note(String),
     Busy(bool),
@@ -123,15 +124,10 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
     });
 
     let session = open_session(cfg, notify);
-    let history: Vec<Message> = session
-        .as_ref()
-        .map_or_default(|store| store.messages())
-        .into_iter()
-        .filter(|message| message.role() != Role::System)
-        .collect();
+    let history = session.as_ref().map_or_default(|store| store.messages());
 
     let abort = Arc::new(AtomicBool::new(false));
-    let mut agent = Agent::new(AgentOptions {
+    let agent = Agent::new(AgentOptions {
         provider: provider.clone(),
         model: cfg.model(),
         registry: registry.clone(),
@@ -147,13 +143,10 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
         approve,
         non_interactive: false,
         abort,
-        session: session.clone(),
+        session,
         log: None,
         max_output_chars: cfg.max_output_chars,
     });
-    // `run` remplace ce drapeau par celui qu'il partage avec l'UI : celui cree
-    // ici ne sert qu'au mode non interactif, ou l'annulation vient du signal.
-    agent.set_session(session);
     Runtime {
         agent,
         provider,
@@ -206,6 +199,10 @@ fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicB
                 match commands::dispatch(&line, &mut agent, cfg, &registry, provider.as_ref()) {
                     Some(commands::Outcome::Render(text)) => {
                         let _ = out.send(Out::Line(format!("\n{text}\n")));
+                        let _ = out.send(Out::Status(status_line(cfg, &agent)));
+                    }
+                    Some(commands::Outcome::Clear) => {
+                        let _ = out.send(Out::Clear);
                         let _ = out.send(Out::Status(status_line(cfg, &agent)));
                     }
                     Some(commands::Outcome::Exit) => break,
@@ -514,12 +511,42 @@ mod tests {
             text.contains("(mock) provider pret"),
             "texte recu: {text:?}"
         );
-        let files = std::fs::read_dir(dir.join("sessions"))
-            .expect("dossier de sessions")
-            .filter_map(Result::ok)
-            .count();
-        assert_eq!(files, 1, "une session doit exister sur disque");
+        let sessions = SessionStore::inspect(&dir.join("sessions"));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages, 2);
+        assert_eq!(sessions[0].first_user.as_deref(), Some("bonjour"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_only_resets_history_after_a_successful_rewrite() {
+        let dir = temp_dir("clear");
+        let cfg = mock_config(dir.clone());
+        let Runtime {
+            mut agent,
+            provider,
+            registry,
+        } = build(&cfg, &|_| {}, None);
+        agent.send("bonjour", &mut |_| ControlFlow::Continue(()));
+        let store = agent.session().unwrap();
+        let tmp = store.file.with_extension("jsonl.tmp");
+        // Un dossier a la place du fichier temporaire simule une erreur
+        // d'ecriture meme quand le test a des droits etendus.
+        std::fs::create_dir(&tmp).unwrap();
+        let clear = |agent: &mut Agent| {
+            commands::dispatch("/clear", agent, &cfg, &registry, provider.as_ref())
+        };
+        assert!(matches!(
+            clear(&mut agent),
+            Some(commands::Outcome::Render(_))
+        ));
+        assert_eq!(agent.messages().len(), 3);
+        std::fs::remove_dir(tmp).unwrap();
+        assert!(matches!(clear(&mut agent), Some(commands::Outcome::Clear)));
+        assert_eq!(agent.messages().len(), 1);
+        let saved = SessionStore::open(&dir, &store.meta.id).unwrap();
+        assert!(saved.messages().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

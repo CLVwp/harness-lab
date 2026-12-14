@@ -9,14 +9,21 @@ thread pour le moteur, deux canaux `mpsc` vers l'écran.
 cargo run                            # TUI (terminal interactif)
 cargo run -- -p "lis README.md"      # mode non interactif : réponse sur stdout
 cargo run -- --help                  # tous les drapeaux
-cargo test                           # 97 tests, hors ligne, provider mock
+cargo test --locked                  # tests hors ligne, provider mock
 cargo clippy --all-targets           # 0 warning
 ```
 
 Variables utiles : `HARNESS_PROVIDER` (`ollama|openai|mock`), `HARNESS_MODEL`,
 `HARNESS_MODE` (`read-only|default|accept|auto`), `HARNESS_CONTEXT_BUDGET`,
 `HARNESS_MAX_STEPS`, `OLLAMA_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`.
-Voir `.env.example`.
+Voir `.env.example` (les variables doivent être exportées dans le shell).
+Pour Ollama, fixer `OLLAMA_CONTEXT_LENGTH` au-dessus du budget total.
+La réserve de sortie est déduite de ce budget.
+
+`/clear` efface les messages de la session active, le transcript et l'historique
+de saisie. Le prompt système reste en mémoire. Les statistiques d'usage, les
+notes et le journal `/bash` sont conservés. `--no-session` désactive la
+persistance et la reprise.
 
 > L'implémentation **TypeScript** d'origine (pédagogique, zéro dépendance npm,
 > `src/`) et ses 145 tests vivent sur la branche
@@ -58,7 +65,7 @@ Voir `.env.example`.
 | 5 — prompt / plateforme | `harness::{prompt,platform}` | ce que le modèle sait de son environnement |
 | 6 — boucle | `harness::agent` | appels, outils, permissions, contexte, persistance |
 | 7 — permissions | `harness::permissions` | allow / ask / deny + escalade sur commande sensible |
-| 7 — retry | `harness::retry` | backoff full jitter ; un flux commencé n'est jamais rejoué |
+| 7 — retry | `harness::retry` | délai exponentiel plafonné et déterministe ; un flux commencé n'est jamais rejoué |
 | 8 — contexte | `harness::{context,tokens}` | troncature marquée, suppression de segments, calibrage |
 | 8 — compaction | `harness::compaction` | les vieux tours deviennent un résumé (`/compact`) |
 | 9 — session | `harness::session` | JSONL append-only, reprise, journal bash |
@@ -81,19 +88,20 @@ clipboard.rs   OSC52 (base64 maison), puis clip/pbcopy en repli
 ```
 
 L'UI ne touche jamais l'`Agent` : elle envoie une ligne, elle reçoit des
-événements. `Ctrl+C` passe par un `Arc<AtomicBool>` partagé, pour couper un appel
-HTTP en cours sans attendre la fin du tour.
+événements. `Ctrl+C` passe par un `Arc<AtomicBool>` partagé. L'annulation est
+coopérative : une lecture HTTP bloquée doit rendre la main avant que le moteur
+puisse traiter l'interruption.
 
 ## Ce que les tests vérifient
 
-- `core` (18) : accumulation des tool calls, flux SSE/NDJSON, classification
+- `core` : accumulation des tool calls, flux SSE/NDJSON, classification
   d'erreurs HTTP, fabrique de providers, transport (URL invalide → erreur, pas
   de panique).
-- `harness` (60) : outils (un outil ne panique pas, il renvoie `is_error`),
+- `harness` : outils (un outil ne panique pas, il renvoie `is_error`),
   permissions, troncature de contexte (message marqué, sinon boucle infinie),
   retry (flux commencé jamais rejoué), session JSONL, compaction, boucle
   d'agent bout en bout avec le provider mock.
-- `tui` (19) : saisie/curseur/historique, sélection souris au caractère, scroll
+- `tui` : saisie/curseur/historique, sélection souris au caractère, scroll
   borné, rendu 3 zones, **aller-retour complet par le moteur réel**
   (`Engine::spawn` + mock + session écrite sur disque) et réponse retrouvée dans
   le cadre peint, commandes, arguments de la ligne de commande.

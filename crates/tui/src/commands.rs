@@ -21,6 +21,7 @@ use std::time::Duration;
 pub enum Outcome {
     /// Afficher ce texte dans le transcript.
     Render(String),
+    Clear,
     /// Quitter proprement.
     Exit,
 }
@@ -44,7 +45,15 @@ pub fn dispatch(
         "/tools" => render(tools(agent, registry)),
         "/context" => render(context(agent, cfg)),
         "/compact" => render(compact(agent, cfg, provider)),
-        "/clear" => render(clear(agent)),
+        "/clear" => {
+            if let Some(store) = agent.session()
+                && let Err(error) = store.rewrite(Vec::new())
+            {
+                return render(format!("effacement impossible : {error}"));
+            }
+            agent.set_history(Vec::new());
+            Some(Outcome::Clear)
+        }
         "/sessions" => render(sessions(cfg)),
         "/resume" => render(resume(agent, cfg, arg)),
         "/bash" => render(bash(agent)),
@@ -75,7 +84,7 @@ pub const COMMANDS: [(&str, &str); 12] = [
         "/bash",
         "commandes bash de la session (code, duree, taille)",
     ),
-    ("/io", "compteur d'ecritures disque"),
+    ("/io", "compteur disque indisponible en Rust"),
     ("/ssd", "sante du disque (SMART)"),
     ("/exit", "quitter"),
 ];
@@ -184,7 +193,10 @@ fn compact(agent: &mut Agent, cfg: &AppConfig, provider: &dyn Provider) -> Strin
         Ok(Some(result)) => {
             let after = estimate_conversation_tokens(&result.messages);
             if let Some(store) = agent.session() {
-                let _ = store.rewrite(result.messages.clone());
+                store.record_usage(result.usage);
+                if let Err(error) = store.rewrite(result.messages.clone()) {
+                    return format!("compaction non sauvegardee : {error}");
+                }
             }
             agent.set_history(result.messages);
             format!(
@@ -201,20 +213,6 @@ fn compact(agent: &mut Agent, cfg: &AppConfig, provider: &dyn Provider) -> Strin
             error.message
         ),
     }
-}
-
-fn clear(agent: &mut Agent) -> String {
-    let system = agent
-        .messages()
-        .iter()
-        .filter(|message| message.role() == harness_core::types::Role::System)
-        .cloned()
-        .collect::<Vec<_>>();
-    agent.set_history(Vec::new());
-    if let Some(store) = agent.session() {
-        let _ = store.rewrite(system);
-    }
-    "conversation videe".into()
 }
 
 fn sessions(cfg: &AppConfig) -> String {
@@ -250,22 +248,28 @@ fn sessions(cfg: &AppConfig) -> String {
 }
 
 fn resume(agent: &mut Agent, cfg: &AppConfig, arg: &str) -> String {
+    if !cfg.persist {
+        return "reprise desactivee par --no-session".into();
+    }
     if arg.is_empty() {
         return "usage: /resume <id ou prefixe> \u{2014} /sessions liste les ids".into();
     }
-    let candidate = SessionStore::list(&cfg.session_dir)
-        .into_iter()
-        .find(|meta| meta.id == arg || meta.id.starts_with(arg));
-    let Some(meta) = candidate else {
-        return format!("aucune session ne commence par {arg}");
+    let sessions = SessionStore::list(&cfg.session_dir);
+    let meta = if let Some(exact) = sessions.iter().find(|m| m.id == arg) {
+        exact
+    } else {
+        let mut candidates = sessions.iter().filter(|m| m.id.starts_with(arg));
+        let Some(first) = candidates.next() else {
+            return format!("aucune session ne commence par {arg}");
+        };
+        if candidates.next().is_some() {
+            return format!("prefixe ambigu : {arg} (voir /sessions)");
+        }
+        first
     };
     match SessionStore::open(&cfg.session_dir, &meta.id) {
         Ok(store) => {
-            let history: Vec<_> = store
-                .messages()
-                .into_iter()
-                .filter(|message| message.role() != harness_core::types::Role::System)
-                .collect();
+            let history = store.messages();
             let count = history.len();
             agent.set_history(history);
             // `store` n'est plus utilise apres : on le deplace au lieu de
@@ -349,10 +353,7 @@ fn ssd(cfg: &AppConfig) -> String {
             "powershell -NoProfile -Command \"$dp = Get-PhysicalDisk; $dp | Select-Object FriendlyName,MediaType,HealthStatus | Format-Table -AutoSize; Get-CimInstance -Namespace root/wmi -ClassName MSFT_StorageReliabilityCounter -ErrorAction SilentlyContinue | Select-Object InstanceName,Wear,Temperature,ReadErrorsTotal,WriteErrorsTotal | Format-Table -AutoSize\"".to_string()
         }
         OsKind::Mac => "diskutil info / | grep -Ei \"solid state|smart status|media error\" ; if command -v smartctl >/dev/null 2>&1; then smartctl -A disk0 2>/dev/null | grep -Ei \"wear|percent|written|error|health\"; else echo \"smartctl absent (brew install smartmontools)\"; fi".to_string(),
-        _ => format!(
-            "dev=$(df -P \"{}\" | awk 'NR==2{{print $1}}'); case \"$dev\" in /dev/nvme*) nvme smart-log \"$dev\" 2>/dev/null | grep -Ei \"wear|percent|used|written|error|critical\";; /dev/*) smartctl -A \"$dev\" 2>/dev/null | grep -Ei \"wear|percent|used|written|error\" || echo \"smartctl absent (apt-get install smartmontools)\";; *) echo \"device racine: $dev\";; esac",
-            cfg.cwd.display()
-        ),
+        _ => "dev=$(df -P . | awk 'NR==2{print $1}'); case \"$dev\" in /dev/nvme*) nvme smart-log \"$dev\" 2>/dev/null | grep -Ei \"wear|percent|used|written|error|critical\";; /dev/*) smartctl -A \"$dev\" 2>/dev/null | grep -Ei \"wear|percent|used|written|error\" || echo \"smartctl absent (apt-get install smartmontools)\";; *) echo \"device racine: $dev\";; esac".to_string(),
     };
     let result = harness::tools::bash::run_shell(&command, &cfg.cwd, Duration::from_secs(15), None);
     let all = format!("{}\n{}", result.stdout, result.stderr);

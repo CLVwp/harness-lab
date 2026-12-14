@@ -4,13 +4,13 @@
 //! d'un tour : on relit ce qui a ete ecrit, et on ignore la derniere ligne
 //! eventuellement incomplete. Une session = un fichier, un evenement = une ligne.
 //!
-//! La compaction est le seul cas qui reecrit le fichier (via un fichier
+//! La compaction et /clear reecrivent le fichier (via un fichier
 //! temporaire puis rename) : c'est atomique, donc pas de session a moitie ecrasee.
 
 use crate::tools::BashRecord;
-use harness_core::types::{Message, Usage};
+use harness_core::types::{Message, Role, Usage};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -94,7 +94,7 @@ pub struct SessionStore {
     notes: Mutex<Vec<String>>,
     bash: Mutex<Vec<BashLog>>,
     /// Le buffer d'append : tout part en UN seul `append` par tour.
-    pending: Mutex<String>,
+    pending: Mutex<Vec<u8>>,
 }
 
 impl SessionStore {
@@ -127,7 +127,7 @@ impl SessionStore {
             usage: Mutex::new(Usage::default()),
             notes: Mutex::new(Vec::new()),
             bash: Mutex::new(Vec::new()),
-            pending: Mutex::new(String::new()),
+            pending: Mutex::new(Vec::new()),
         };
         let line = serde_json::to_string(&Record::Meta {
             id: store.meta.id.clone(),
@@ -135,23 +135,31 @@ impl SessionStore {
             cwd: store.meta.cwd.clone(),
             provider: store.meta.provider.clone(),
             model: store.meta.model.clone(),
-        })
-        .unwrap_or_default();
-        std::fs::write(&store.file, format!("{line}\n"))?;
+        })?;
+        let mut file = std::fs::File::create_new(&store.file)?;
+        writeln!(file, "{line}")?;
         Ok(store)
     }
 
     /// Reouvre une session : la derniere ligne eventuellement incomplete est ignoree.
     pub fn open(dir: &Path, id: &str) -> std::io::Result<Self> {
+        if id.is_empty() || id.contains(['/', '\\', ':']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "identifiant de session invalide",
+            ));
+        }
         let file = dir.join(format!("{id}.jsonl"));
-        let raw = std::fs::read_to_string(&file)?;
+        // Une coupure au milieu d'un caractere UTF-8 ne condamne pas les
+        // lignes precedentes : decoder chaque enregistrement separement.
+        let raw = std::fs::read(&file)?;
         let mut meta: Option<SessionMeta> = None;
         let mut messages = Vec::new();
         let mut usage = Usage::default();
         let mut notes = Vec::new();
         let mut bash = Vec::new();
-        for line in raw.lines() {
-            let Ok(record) = serde_json::from_str::<Record>(line) else {
+        for line in raw.split(|&byte| byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<Record>(line) else {
                 continue;
             };
             match record {
@@ -170,7 +178,8 @@ impl SessionStore {
                         model,
                     });
                 }
-                Record::Message { m } => messages.push(m),
+                Record::Message { m } if m.role() != Role::System => messages.push(m),
+                Record::Message { .. } => {}
                 Record::Usage { input, output } => {
                     usage = Usage {
                         input_tokens: input,
@@ -191,7 +200,12 @@ impl SessionStore {
             usage: Mutex::new(usage),
             notes: Mutex::new(notes),
             bash: Mutex::new(bash),
-            pending: Mutex::new(String::new()),
+            // Apres un crash, le prochain evenement doit commencer sur sa propre ligne.
+            pending: Mutex::new(if raw.ends_with(b"\n") {
+                vec![]
+            } else {
+                vec![b'\n']
+            }),
         })
     }
 
@@ -208,8 +222,15 @@ impl SessionStore {
     }
 
     pub fn append_message(&self, message: Message) -> std::io::Result<()> {
-        self.messages.lock().expect("mutex").push(message.clone());
-        self.queue(&Record::Message { m: message })
+        if message.role() == Role::System {
+            return Ok(());
+        }
+        let record = Record::Message { m: message };
+        self.queue(&record)?;
+        if let Record::Message { m } = record {
+            self.messages.lock().expect("mutex").push(m);
+        }
+        Ok(())
     }
 
     pub fn record_usage(&self, usage: Usage) {
@@ -254,29 +275,34 @@ impl SessionStore {
         let line = serde_json::to_string(record)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut pending = self.pending.lock().expect("mutex");
-        pending.push_str(&line);
-        pending.push('\n');
+        pending.extend_from_slice(line.as_bytes());
+        pending.push(b'\n');
         Ok(())
     }
 
     /// Un seul append par tour : compromis crash-safe / usure SSD.
     pub fn flush(&self) -> std::io::Result<()> {
-        let chunk = {
-            let mut pending = self.pending.lock().expect("mutex");
-            if pending.is_empty() {
-                return Ok(());
+        let mut pending = self.pending.lock().expect("mutex");
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.file)?;
+        // Une ecriture partielle peut couper un caractere UTF-8. Garder les
+        // octets restants, sans rejouer ceux que le fichier a deja acceptes.
+        while !pending.is_empty() {
+            match file.write(&pending) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => drop(pending.drain(..n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            std::mem::take(&mut *pending)
-        };
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.file)?;
-        file.write_all(chunk.as_bytes())
+        }
+        Ok(())
     }
 
     /// Reecriture atomique (compaction) : temporaire puis rename.
-    pub fn rewrite(&self, messages: Vec<Message>) -> std::io::Result<()> {
+    pub fn rewrite(&self, mut messages: Vec<Message>) -> std::io::Result<()> {
+        messages.retain(|m| m.role() != Role::System);
         let mut lines: Vec<String> = Vec::new();
         lines.push(serde_json::to_string(&Record::Meta {
             id: self.meta.id.clone(),
@@ -304,6 +330,7 @@ impl SessionStore {
         let tmp = self.file.with_extension("jsonl.tmp");
         std::fs::write(&tmp, format!("{}\n", lines.join("\n")))?;
         std::fs::rename(&tmp, &self.file)?;
+        self.pending.lock().expect("mutex").clear();
         *self.messages.lock().expect("mutex") = messages;
         Ok(())
     }
@@ -315,22 +342,24 @@ impl SessionStore {
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
             .filter_map(|entry| {
-                let raw = std::fs::read_to_string(entry.path()).ok()?;
-                let first = raw.lines().next()?;
-                match serde_json::from_str::<Record>(first) {
+                let file = std::fs::File::open(entry.path()).ok()?;
+                let first = BufReader::new(file).lines().next()?.ok()?;
+                match serde_json::from_str::<Record>(&first) {
                     Ok(Record::Meta {
                         id,
                         created_at,
                         cwd,
                         provider,
                         model,
-                    }) => Some(SessionMeta {
-                        id,
-                        created_at,
-                        cwd,
-                        provider,
-                        model,
-                    }),
+                    }) if entry.file_name() == std::ffi::OsStr::new(&format!("{id}.jsonl")) => {
+                        Some(SessionMeta {
+                            id,
+                            created_at,
+                            cwd,
+                            provider,
+                            model,
+                        })
+                    }
                     _ => None,
                 }
             })
@@ -343,13 +372,13 @@ impl SessionStore {
         let mut out: Vec<SessionInfo> = Vec::new();
         for meta in Self::list(dir) {
             let file = dir.join(format!("{}.jsonl", meta.id));
-            let Ok(raw) = std::fs::read_to_string(&file) else {
+            let Ok(raw) = std::fs::read(&file) else {
                 continue;
             };
             let mut messages = 0usize;
             let mut first_user = None;
-            for line in raw.lines() {
-                if let Ok(Record::Message { m }) = serde_json::from_str::<Record>(line) {
+            for line in raw.split(|&byte| byte == b'\n') {
+                if let Ok(Record::Message { m }) = serde_json::from_slice::<Record>(line) {
                     messages += 1;
                     if first_user.is_none()
                         && let Message::User { content } = &m
@@ -476,6 +505,9 @@ mod tests {
             .map(|stem| stem.to_string_lossy().to_string())
             .expect("un nom de fichier");
         assert_eq!(stem, store.meta.id);
+        let nested = dir.0.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(SessionStore::open(&nested, &format!("../{stem}")).is_err());
     }
 
     #[test]
@@ -503,7 +535,7 @@ mod tests {
             .append(true)
             .open(&store.file)
             .expect("open file");
-        file.write_all(b"{\"t\":\"message\",\"m\":{\"role\":\"use")
+        file.write_all(b"{\"t\":\"message\",\"m\":{\"role\":\"use\xc3")
             .expect("write partiel");
         drop(file);
 
@@ -513,6 +545,25 @@ mod tests {
             1,
             "la ligne tronquee est ignoree"
         );
+        reopened.append_message(Message::user("deux")).unwrap();
+        reopened.flush().unwrap();
+        let saved = SessionStore::open(&dir.0, &store.meta.id).unwrap();
+        assert_eq!(saved.messages()[1].content(), "deux");
+        assert_eq!(SessionStore::inspect(&dir.0)[0].messages, 2);
+    }
+
+    #[test]
+    fn failed_flush_preserves_pending_messages() {
+        let dir = Dir::new("retry-flush");
+        let store = SessionStore::create(&dir.0, ".", "mock", "m").unwrap();
+        let backup = store.file.with_extension("bak");
+        std::fs::rename(&store.file, &backup).unwrap();
+        store.append_message(Message::user("à conserver")).unwrap();
+        assert!(store.flush().is_err());
+        std::fs::rename(backup, &store.file).unwrap();
+        store.flush().unwrap();
+        let saved = SessionStore::open(&dir.0, &store.meta.id).unwrap();
+        assert_eq!(saved.messages(), vec![Message::user("à conserver")]);
     }
 
     #[test]
@@ -539,15 +590,15 @@ mod tests {
         store
             .append_message(Message::user("vieux"))
             .expect("append");
-        store.flush().expect("flush");
         store
             .rewrite(vec![Message::system("sys"), Message::user("resume")])
             .expect("rewrite");
+        store.append_message(Message::system("interne")).unwrap();
+        store.flush().unwrap();
+        let raw = std::fs::read_to_string(&store.file).unwrap();
+        assert!(!raw.contains("\"system\""));
         let reopened = SessionStore::open(&dir.0, &store.meta.id).expect("open");
-        assert_eq!(reopened.messages().len(), 2);
-        assert!(
-            matches!(&reopened.messages()[1], Message::User { content } if content == "resume")
-        );
+        assert_eq!(reopened.messages(), vec![Message::user("resume")]);
     }
 
     #[test]

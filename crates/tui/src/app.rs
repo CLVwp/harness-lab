@@ -160,6 +160,16 @@ impl App {
         self.transcript.push(text);
     }
 
+    pub fn clear_conversation(&mut self) {
+        self.transcript.clear();
+        self.scroll = 0;
+        self.selection = None;
+        self.history.clear();
+        self.history_pos = None;
+        self.last_ms = None;
+        self.set_notice("conversation videe");
+    }
+
     /// Un diff d'outil arrive comme un BLOC, pas comme une ligne : il se replie
     /// au-dela de six lignes, et son resume dit deja ce qu'il contient
     /// (`+3 -1`), donc on peut le laisser ferme sans perdre l'essentiel.
@@ -343,14 +353,12 @@ impl App {
             }
             KeyCode::Char('q') if ctrl => Action::Quit,
             KeyCode::Char('u') if ctrl => {
-                let tail: Vec<char> = self.input[self.cursor..].to_vec();
-                self.input = tail;
+                self.input.drain(..self.cursor);
                 self.cursor = 0;
                 Action::None
             }
             KeyCode::Char('w') if ctrl => {
-                let head: Vec<char> = self.input[..self.cursor].to_vec();
-                let cut = head
+                let cut = self.input[..self.cursor]
                     .iter()
                     .rposition(|c| c.is_whitespace())
                     .map_or(0, |i| i + 1);
@@ -531,6 +539,24 @@ mod tests {
         let mut app = App::new(40, 10);
         app.push_line("alpha beta gamma\nseconde ligne ici");
         app
+    }
+
+    #[test]
+    fn clear_resets_view_and_input_history() {
+        let mut app = app();
+        app.history.push("ancien".into());
+        app.scroll = 1;
+        app.selection = Some(Selection {
+            from: (0, 0),
+            to: (1, 0),
+        });
+        app.clear_conversation();
+        app.on_key(key(KeyCode::Up), 10);
+        assert!(app.input.is_empty());
+        assert!(app.selection.is_none());
+        assert_eq!(app.scroll, 0);
+        app.push_line("nouveau");
+        assert_eq!(app.transcript.lines(), &["nouveau"]);
     }
 
     #[test]

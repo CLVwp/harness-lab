@@ -10,7 +10,7 @@
 
 use crate::context::split_segments;
 use harness_core::accumulate::Accumulator;
-use harness_core::errors::ProviderError;
+use harness_core::errors::{ErrorKind, ProviderError};
 use harness_core::types::{ChatRequest, Message, Provider, Usage};
 use std::ops::ControlFlow;
 
@@ -67,10 +67,10 @@ pub fn compact_history(
         ControlFlow::Continue(())
     })?;
     let turn = accumulator.result();
-    let summary = match turn.content.trim() {
-        "" => "(resume vide)".to_string(),
-        text => text.to_string(),
-    };
+    let summary = turn.content.trim().to_string();
+    if summary.is_empty() {
+        return Err(ProviderError::new("resume vide", ErrorKind::Unknown));
+    }
 
     let mut out = system;
     out.push(Message::user(format!(
@@ -140,9 +140,7 @@ mod tests {
     #[test]
     fn un_resume_vide_ne_casse_pas_la_conversation() {
         let provider = MockProvider::new(vec![MockTurn::text("   ")]);
-        let result = compact_history(&provider, "mock-1", &conversation(3), 2, None)
-            .expect("compaction")
-            .expect("assez de segments");
-        assert!(result.summary.contains("(resume vide)"));
+        let result = compact_history(&provider, "mock-1", &conversation(3), 2, None);
+        assert!(result.is_err(), "ne pas ecraser les anciens tours");
     }
 }

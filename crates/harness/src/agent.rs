@@ -137,9 +137,9 @@ fn send_event(sink: &mut Emit<'_>, event: AgentEvent) -> bool {
 }
 
 impl Agent {
-    pub fn new(opts: AgentOptions) -> Self {
-        let mut messages = vec![Message::system(opts.system_prompt.clone())];
-        messages.extend(opts.history.clone());
+    pub fn new(mut opts: AgentOptions) -> Self {
+        let mut messages = vec![Message::system(std::mem::take(&mut opts.system_prompt))];
+        messages.append(&mut opts.history);
         Self {
             opts,
             messages,
@@ -165,12 +165,12 @@ impl Agent {
 
     /// Remplace l'historique (reprise de session, compaction).
     pub fn set_history(&mut self, history: Vec<Message>) {
-        let system = self.messages.first().cloned();
-        self.messages.clear();
-        if let Some(system) = system {
-            self.messages.push(system);
-        }
-        self.messages.extend(history);
+        self.messages.truncate(1);
+        self.messages.extend(
+            history
+                .into_iter()
+                .filter(|m| !matches!(m, Message::System { .. })),
+        );
     }
 
     pub fn abort_flag(&self) -> Arc<AtomicBool> {
@@ -191,6 +191,27 @@ impl Agent {
     }
 
     pub fn send(&mut self, user_text: &str, sink: &mut Emit<'_>) {
+        // Tous les retours du tour, y compris sans outil, passent par ici.
+        self.run_turn(user_text, sink);
+        self.opts.abort.store(false, Ordering::Relaxed);
+        self.flush_session(sink);
+    }
+
+    fn flush_session(&self, sink: &mut Emit<'_>) {
+        if let Some(session) = &self.opts.session
+            && let Err(error) = session.flush()
+        {
+            send_event(
+                sink,
+                AgentEvent::Notice {
+                    level: Level::Warn,
+                    text: format!("session non sauvegardee : {error}"),
+                },
+            );
+        }
+    }
+
+    fn run_turn(&mut self, user_text: &str, sink: &mut Emit<'_>) {
         self.last_text.clear();
         self.persist(Message::user(user_text));
         let budget = self
@@ -273,6 +294,9 @@ impl Agent {
             let log = self.opts.log.clone();
             let result = {
                 let counter = &mut |event: ProviderEvent| {
+                    if self.opts.abort.load(Ordering::Relaxed) {
+                        return ControlFlow::Break(());
+                    }
                     accumulator.push(event.clone());
                     match event {
                         ProviderEvent::Text { delta } => {
@@ -304,18 +328,18 @@ impl Agent {
                 )
             };
 
+            if self.opts.abort.load(Ordering::Relaxed) {
+                send_event(
+                    sink,
+                    AgentEvent::Done {
+                        stop_reason: StopReason::Aborted,
+                        steps: step,
+                        text: step_text,
+                    },
+                );
+                return;
+            }
             if let Err(error) = result {
-                if self.opts.abort.load(Ordering::Relaxed) {
-                    send_event(
-                        sink,
-                        AgentEvent::Done {
-                            stop_reason: StopReason::Aborted,
-                            steps: step,
-                            text: self.last_text.clone(),
-                        },
-                    );
-                    return;
-                }
                 let text = format!("{}: {}", error.kind.as_str(), error.message);
                 let _ = send_event(
                     sink,
@@ -411,9 +435,7 @@ impl Agent {
                     return;
                 }
             }
-            if let Some(session) = &self.opts.session {
-                let _ = session.flush();
-            }
+            self.flush_session(sink);
         }
 
         let _ = send_event(
@@ -694,6 +716,22 @@ mod tests {
                 ..
             }
         )));
+        let next = collect(&mut a, "suite");
+        assert!(next.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn replacing_history_keeps_only_the_current_system_prompt() {
+        let mut a = agent(MockProvider::new(vec![]), &[]);
+        let original = a.messages()[0].clone();
+        a.set_history(vec![Message::system("ancien"), Message::user("resume")]);
+        assert_eq!(a.messages(), &[original, Message::user("resume")]);
     }
 
     #[test]
