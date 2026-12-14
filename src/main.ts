@@ -166,6 +166,25 @@ async function main(): Promise<number> {
     maxWritesPerFilePerTurn: cfg.maxWritesPerFilePerTurn,
   });
 
+  // Référence vivante : /resume la remplace à chaud, l'agent la suit via setSession.
+  const sessionRef: { current?: SessionStore } = { current: session };
+
+  const agentPlaceholder: { agent?: ReturnType<typeof createAgent> } = {};
+  async function resumeSession(idPrefix: string): Promise<string> {
+    const metas = await SessionStore.list(cfg.sessionDir);
+    const meta = metas.find((m) => m.id === idPrefix) ?? metas.find((m) => m.id.startsWith(idPrefix));
+    if (!meta) return `session inconnue: ${idPrefix} — /sessions liste les ids`;
+    const s = await SessionStore.open(cfg.sessionDir, meta.id);
+    await s.flush();
+    const agent = agentPlaceholder.agent!;
+    const sys = agent.messages.filter((m) => m.role === 'system');
+    agent.messages.length = 0;
+    agent.messages.push(...sys, ...s.messages);
+    agent.setSession(s);
+    sessionRef.current = s;
+    return `session reprise: ${meta.id} — ${s.messages.length} messages, ${s.bashLog.length} commandes bash`;
+  }
+
   const approvalBridge = createApprovalBridge();
   const printFlag = str(flags.print);
   const printMode = printFlag !== undefined || parsed.positionals.length > 0;
@@ -194,6 +213,7 @@ async function main(): Promise<number> {
     tokenBudget: num(flags['token-budget']),
     log: (text: string) => (logTarget.sink ?? ((t: string) => process.stderr.write(t)))(text),
   });
+  agentPlaceholder.agent = agent;
 
   const prompt =
     printFlag !== undefined
@@ -237,7 +257,8 @@ async function main(): Promise<number> {
 
   const commandCtx = {
     tools,
-    session,
+    sessionRef,
+    resumeSession,
     provider: cfg.providerId,
     model: cfg.model,
     contextBudget: cfg.contextBudget,

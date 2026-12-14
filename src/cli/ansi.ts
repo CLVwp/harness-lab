@@ -39,6 +39,19 @@ export function paint(code: string, text: string, color = true): string {
   return color ? `${ESC}${code}m${text}${ESC}0m` : text;
 }
 
+/**
+ * Marqueurs de blocs pliables (folds) : le renderer les émet sur une ligne à
+ * part, le Transcript les consomme et tague les lignes entre les deux.
+ * \u0001<id>\u0001 = ouvre, \u0002<id>\u0002 = ferme. Jamais affichés.
+ */
+export const FOLD_OPEN = '\u0001';
+export const FOLD_CLOSE = '\u0002';
+
+/** Retire toutes les sequences SGR (pour copier du texte propre). */
+export function stripAnsi(text: string): string {
+  return text.replace(/\u001B\[[0-9;]*m/g, '');
+}
+
 /** Longueur de la sequence SGR commencant a `i` (0 si ce n'en est pas une). */
 function sgrAt(text: string, i: number): number {
   if (text[i] !== '\u001B' || text[i + 1] !== '[') return 0;

@@ -33,7 +33,7 @@ export type AgentEvent =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
   | { type: 'tool_request'; call: ToolCall; args: Record<string, unknown> | null }
-  | { type: 'tool_result'; id: string; name: string; ok: boolean; preview: string; ms: number }
+  | { type: 'tool_result'; id: string; name: string; ok: boolean; preview: string; ms: number; /** Sortie complete (tronquee a maxOutputChars) : sert aux blocs pliables de la TUI. */ content: string }
   | { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
   | {
       type: 'context';
@@ -78,6 +78,8 @@ export type Agent = {
   readonly budget: TokenBudget;
   send(userText: string, opts?: { signal?: AbortSignal }): AsyncGenerator<AgentEvent, void, void>;
   compact(): Promise<{ before: number; after: number; summarizedSegments: number } | null>;
+  /** Remplace la session persistée à chaud (commande /resume). */
+  setSession(session?: SessionStore): void;
 };
 
 const RESULT_PREVIEW = 240;
@@ -243,7 +245,7 @@ export function createAgent(opts: AgentOptions): Agent {
         const started = Date.now();
         const parsedArgs = parseToolArgs(call.argsJson);
         yield { type: 'tool_request', call, args: parsedArgs.ok ? parsedArgs.value : null };
-        const { message, preview, ok } = await executeToolCall(
+        const { message, preview, ok, content } = await executeToolCall(
           call,
           { ...opts, policy, maxOutputChars },
           {
@@ -258,7 +260,7 @@ export function createAgent(opts: AgentOptions): Agent {
           toolTimeoutMs,
         );
         await persist(message);
-        yield { type: 'tool_result', id: call.id, name: call.name, ok, preview, ms: Date.now() - started };
+        yield { type: 'tool_result', id: call.id, name: call.name, ok, preview, ms: Date.now() - started, content };
       }
       // Un appendFile par step (pas par message) : compromis crash-safe / usure SSD.
       await opts.session?.flush();
@@ -271,6 +273,9 @@ export function createAgent(opts: AgentOptions): Agent {
     messages,
     budget,
     send,
+    setSession(session) {
+      opts.session = session;
+    },
     async compact() {
       const before = estimateConversationTokens(messages);
       const result = await compactHistory({
@@ -308,11 +313,12 @@ async function executeToolCall(
   deps: ExecuteDeps,
   ctx: ToolCtx,
   timeoutMs: number,
-): Promise<{ message: Extract<Message, { role: 'tool' }>; preview: string; ok: boolean }> {
+): Promise<{ message: Extract<Message, { role: 'tool' }>; preview: string; ok: boolean; content: string }> {
   const fail = (content: string) => ({
     message: { role: 'tool' as const, toolCallId: call.id, name: call.name, content, isError: true },
     preview: content,
     ok: false,
+    content,
   });
 
   const tool = deps.tools.find((t) => t.name === call.name);
@@ -357,6 +363,7 @@ async function executeToolCall(
     },
     preview: truncate(content.replace(/\s+/g, ' ').trim(), RESULT_PREVIEW),
     ok: !result.isError,
+    content,
   };
 }
 

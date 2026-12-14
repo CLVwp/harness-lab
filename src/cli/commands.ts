@@ -6,6 +6,7 @@
  */
 
 import type { Agent } from '../harness/agent.ts';
+import { C, paint } from './ansi.ts';
 import { splitSegments } from '../harness/context.ts';
 import type { IoGuard } from '../harness/io.ts';
 import {
@@ -24,7 +25,10 @@ import { SessionStore, type BashRecord } from '../harness/session.ts';
 export type CommandContext = {
   agent: Agent;
   tools: Tool[];
-  session?: SessionStore;
+  /** Référence vivante : /resume la remplace, l'agent et la barre d'état la relisent. */
+  sessionRef: { current?: SessionStore };
+  /** Reprend une session à chaud (id ou préfixe). */
+  resumeSession: (idPrefix: string) => Promise<string>;
   provider: string;
   model: string;
   contextBudget: number;
@@ -102,7 +106,7 @@ export const COMMANDS: Record<string, Handler> = {
           `provider      : ${ctx.provider} / ${ctx.model}`,
           `shell         : ${loadPlatform(ctx.cwd).shell}`,
           `permissions   : ${ctx.policy.mode} — ${MODE_INFO[ctx.policy.mode]}`,
-          `session       : ${ctx.session ? ctx.session.id : '(non persistee)'}`,
+          `session       : ${ctx.sessionRef.current ? ctx.sessionRef.current.id : '(non persistee)'}`,
         ].join('\n'),
       };
     },
@@ -132,7 +136,7 @@ export const COMMANDS: Record<string, Handler> = {
       const system = ctx.agent.messages.filter((m) => m.role === 'system');
       ctx.agent.messages.length = 0;
       ctx.agent.messages.push(...system);
-      if (ctx.session) await ctx.session.rewrite(ctx.agent.messages);
+      if (ctx.sessionRef.current) await ctx.sessionRef.current.rewrite(ctx.agent.messages);
       return { render: 'conversation videe' };
     },
   },
@@ -145,7 +149,7 @@ export const COMMANDS: Record<string, Handler> = {
   '/bash': {
     description: 'historique des commandes bash de la session (code, durée, taille de sortie)',
     run: (_arg, ctx) => {
-      const log = ctx.session?.bashLog ?? [];
+      const log = ctx.sessionRef.current?.bashLog ?? [];
       if (log.length === 0) return { render: 'aucune commande bash dans cette session' };
       const fmtBytes = (n: number): string =>
         n >= 1048576 ? `${(n / 1048576).toFixed(1)} Mo` : n >= 1024 ? `${(n / 1024).toFixed(1)} Ko` : `${n} o`;
@@ -219,15 +223,35 @@ export const COMMANDS: Record<string, Handler> = {
   },
 
   '/sessions': {
-    description: 'liste les sessions enregistrees (reprise: --resume <id>)',
+    description: 'liste les sessions (chemin, taille, aperçu) — reprendre: /resume <id>',
     run: async (_arg, ctx) => {
-      const metas = await SessionStore.list(ctx.sessionDir);
-      if (metas.length === 0) return { render: 'aucune session enregistree' };
+      const infos = await SessionStore.inspect(ctx.sessionDir);
+      if (infos.length === 0) {
+        return { render: `aucune session dans ${ctx.sessionDir}` };
+      }
+      const fmtKo = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} Mo` : `${(b / 1024).toFixed(0)} Ko`);
+      const lines = infos.map(
+        (s) =>
+          `  ${s.id}  ${s.createdAt.slice(0, 16).replace('T', ' ')}  ${s.provider}/${s.model}  ${s.messages} msg  ${fmtKo(s.bytes)}\n` +
+          `    ${paint(C.faint, JSON.stringify(s.firstUser ?? ''))}`,
+      );
       return {
-        render: metas
-          .map((m) => `  ${m.id}  ${m.createdAt.slice(0, 16).replace('T', ' ')}  ${m.provider}/${m.model}`)
-          .join('\n'),
+        render: [
+          `sessions dans ${ctx.sessionDir} (${infos.length})`,
+          ...lines,
+          '',
+          paint(C.dim, 'reprendre : tape /resume puis choisis dans la palette (↑↓, Tab, clic) — ou /resume <id>'),
+        ].join('\n'),
       };
+    },
+  },
+
+  '/resume': {
+    description: 'reprendre une session à chaud (id ou préfixe) : /resume <id>',
+    run: async (arg, ctx) => {
+      const id = arg.trim();
+      if (!id) return { render: 'usage: /resume <id ou préfixe> — /sessions liste les ids' };
+      return { render: await ctx.resumeSession(id) };
     },
   },
 

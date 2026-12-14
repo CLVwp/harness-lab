@@ -12,22 +12,33 @@
  *  - ici : le cablage avec l'agent, les commandes et les approbations.
  */
 
-import { C, paint, wrapAnsi } from './ansi.ts';
+import { C, FOLD_CLOSE, FOLD_OPEN, paint, stripAnsi, wrapAnsi } from './ansi.ts';
 import { dispatchCommand, COMMANDS, type CommandContext } from './commands.ts';
+import { SessionStore } from '../harness/session.ts';
 import { createRenderer } from './render.ts';
 import { openScreen, type Key, type Screen } from './screen.ts';
-import { buildFrame, initialState, paletteItems, reduce, type CommandInfo, type TuiState } from './tui-model.ts';
+import { buildFrame, initialState, paletteItems, reduce, type CommandInfo, type FoldInfo, type TuiState } from './tui-model.ts';
 import type { ApprovalBridge } from './repl.ts';
 import type { Agent } from '../harness/agent.ts';
 import type { ApprovalRequest } from '../harness/permissions.ts';
 import { estimateConversationTokens } from '../harness/tokens.ts';
 
-/** Lignes brutes + leur decoupe en largeur : on ne recoupe que la queue. */
+type RawLine = { text: string; foldId?: string };
+
+/**
+ * Lignes brutes + leur decoupe en largeur. On ne recoupe que la queue (la
+ * dernière ligne brute grandit à chaque token). Gère aussi les blocs
+ * pliables : le renderer émet des lignes de contrôle FOLD_OPEN/FOLD_CLOSE
+ * qu'on consomme ici pour taguer les lignes du bloc.
+ */
 export class Transcript {
-  private rawLines: string[] = [''];
+  private raw: RawLine[] = [{ text: '' }];
   private wrapped: string[] = [''];
-  /** Index dans `wrapped` ou commence le rendu de la derniere ligne brute. */
-  private tailStart = 0;
+  /** Index dans `wrapped` du début de chaque raw line. */
+  private wrapOfRaw: number[] = [0];
+  private foldsRaw: { id: string; fromRaw: number; toRaw: number }[] = [];
+  private openFolds: { id: string; startRaw: number }[] = [];
+  private fullRebuild = true;
   width: number;
 
   constructor(width: number) {
@@ -35,33 +46,90 @@ export class Transcript {
   }
 
   lines(): string[] {
+    this.rebuildIfNeeded();
     return this.wrapped;
   }
 
-  write(text: string): void {
-    const parts = `${this.rawLines[this.rawLines.length - 1]}${text}`.split('\n');
-    this.rawLines.length -= 1;
-    this.wrapped.length = this.tailStart;
-    for (let i = 0; i < parts.length; i += 1) {
-      if (i === parts.length - 1) this.tailStart = this.wrapped.length;
-      this.wrapped.push(...wrapAnsi(parts[i], this.width));
+  /** Lignes wrappées + folds (index wrapped, `to` exclusif). */
+  view(): { lines: string[]; folds: FoldInfo[] } {
+    this.rebuildIfNeeded();
+    const folds: FoldInfo[] = [];
+    for (const f of this.foldsRaw) {
+      folds.push({ id: f.id, from: this.wrapOfRaw[f.fromRaw] ?? 0, to: this.wrapOfRaw[f.toRaw] ?? this.wrapped.length });
     }
-    this.rawLines.push(...parts);
+    // Un fold jamais fermé (crash mid-stream) s'étend jusqu'à la fin.
+    for (const f of this.openFolds) {
+      folds.push({ id: f.id, from: this.wrapOfRaw[f.startRaw] ?? this.wrapped.length, to: this.wrapped.length });
+    }
+    return { lines: this.wrapped, folds };
+  }
+
+  write(text: string): void {
+    const last = this.raw[this.raw.length - 1];
+    const parts = `${last.text}${text}`.split('\n');
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      // Lignes de contrôle de fold (y compris en première position).
+      const open = part.length > 2 && part.startsWith(FOLD_OPEN) && part.endsWith(FOLD_OPEN) ? part.slice(1, -1) : null;
+      const close = part.length > 2 && part.startsWith(FOLD_CLOSE) && part.endsWith(FOLD_CLOSE) ? part.slice(1, -1) : null;
+      if (open) {
+        this.openFolds.push({ id: open, startRaw: this.raw.length });
+        if (i === 0) {
+          this.raw[this.raw.length - 1] = { text: '', foldId: last.foldId };
+          this.rewrapFrom(this.raw.length - 1);
+        }
+        continue;
+      }
+      if (close) {
+        const f = this.openFolds.pop();
+        if (f) this.foldsRaw.push({ id: f.id, fromRaw: f.startRaw, toRaw: this.raw.length });
+        if (i === 0) {
+          this.raw[this.raw.length - 1] = { text: '', foldId: last.foldId };
+          this.rewrapFrom(this.raw.length - 1);
+        }
+        continue;
+      }
+      const foldId = this.openFolds.length > 0 ? this.openFolds[this.openFolds.length - 1].id : undefined;
+      if (i === 0) {
+        // La première part remplace la queue de la dernière ligne brute.
+        this.raw[this.raw.length - 1] = { text: part, foldId: last.foldId ?? foldId };
+        this.rewrapFrom(this.raw.length - 1);
+      } else {
+        this.raw.push({ text: part, foldId });
+        this.wrapOfRaw.push(this.wrapped.length);
+        this.wrapped.push(...wrapAnsi(part, this.width));
+      }
+    }
   }
 
   setWidth(width: number): void {
     this.width = width;
-    this.wrapped = [];
-    this.rawLines.forEach((raw, index) => {
-      if (index === this.rawLines.length - 1) this.tailStart = this.wrapped.length;
-      this.wrapped.push(...wrapAnsi(raw, this.width));
-    });
+    this.fullRebuild = true;
   }
 
   clear(): void {
-    this.rawLines = [''];
+    this.raw = [{ text: '' }];
     this.wrapped = [''];
-    this.tailStart = 0;
+    this.wrapOfRaw = [0];
+    this.foldsRaw = [];
+    this.openFolds = [];
+    this.fullRebuild = true;
+  }
+
+  private rewrapFrom(rawIndex: number): void {
+    this.wrapped.length = this.wrapOfRaw[rawIndex];
+    this.wrapped.push(...wrapAnsi(this.raw[rawIndex].text, this.width));
+  }
+
+  private rebuildIfNeeded(): void {
+    if (!this.fullRebuild) return;
+    this.fullRebuild = false;
+    this.wrapped = [];
+    this.wrapOfRaw = [];
+    for (const r of this.raw) {
+      this.wrapOfRaw.push(this.wrapped.length);
+      this.wrapped.push(...wrapAnsi(r.text, this.width));
+    }
   }
 }
 
@@ -115,6 +183,9 @@ export async function startTui(opts: TuiOptions): Promise<void> {
   let current: AbortController | null = null;
   let paletteTop = screen.rows - 1;
   let paletteCount = 0;
+  let foldRows = new Map<number, string>();
+  let rowMap: number[] = [];
+  let sessionItems: CommandInfo[] = [];
   let pendingApproval: ((ok: boolean) => void) | null = null;
   let frameTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
@@ -129,6 +200,28 @@ export async function startTui(opts: TuiOptions): Promise<void> {
     if (added > 0 && state.scroll > 0) state.scroll += added;
   }
 
+  async function loadSessionItems(): Promise<void> {
+    try {
+      const infos = await SessionStore.inspect(ctx.sessionDir);
+      sessionItems = infos.map((s) => ({
+        name: `/resume ${s.id}`,
+        description: `${s.createdAt.slice(5, 16).replace('T', ' ')} · ${s.messages} msg · ${(s.bytes / 1024).toFixed(0)} Ko · ${s.firstUser ?? ''}`.slice(0, 90),
+      }));
+    } catch {
+      sessionItems = [];
+    }
+  }
+
+  /** Palette contextuelle : /resume propose les sessions, sinon les commandes. */
+  function currentItems(input: string): CommandInfo[] | null {
+    if (input.startsWith('/resume')) {
+      const q = input.toLowerCase();
+      const items = sessionItems.filter((s) => s.name.toLowerCase().startsWith(q));
+      return items.length > 0 ? items : null;
+    }
+    return paletteItems(input, COMMAND_INFOS);
+  }
+
   function statusText(): string[] {
     const used = estimateConversationTokens(agent.messages);
     const budget = Math.max(1, ctx.contextBudget);
@@ -138,7 +231,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
       ctx.policy.mode,
       `${ctx.provider}/${ctx.model}`,
       `contexte ~${used}/${budget} ${bar}`,
-      ctx.session ? `session ${ctx.session.id.slice(0, 8)}` : 'sans session',
+      ctx.sessionRef.current ? `session ${ctx.sessionRef.current.id.slice(0, 8)}` : 'sans session',
     ];
     if (state.busy) parts.push('génération\u2026');
     if (state.scroll > 0) parts.push(`\u2191 ${state.scroll}`);
@@ -147,9 +240,12 @@ export async function startTui(opts: TuiOptions): Promise<void> {
 
   function render() {
     if (closed) return;
-    const items = paletteItems(state.input, COMMAND_INFOS);
+    const view = transcript.view();
+    const items = currentItems(state.input);
     const frame = buildFrame({
-      transcript: transcript.lines(),
+      transcript: view.lines,
+      folds: view.folds,
+      selection: state.selection,
       state,
       status: statusText(),
       items,
@@ -158,6 +254,8 @@ export async function startTui(opts: TuiOptions): Promise<void> {
     });
     paletteTop = frame.paletteTop;
     paletteCount = frame.paletteCount;
+    foldRows = frame.foldRows;
+    rowMap = frame.rowMap;
     screen.draw(frame.lines, frame.cursor);
   }
 
@@ -197,6 +295,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
       return;
     }
     if (result.render) transcript.write(`${result.render}\n`);
+    if (line.startsWith('/sessions') || line.startsWith('/resume')) await loadSessionItems();
     requestFrame();
     if (result.exit) shutdown();
   }
@@ -228,7 +327,15 @@ export async function startTui(opts: TuiOptions): Promise<void> {
 
   function handleKey(key: Key) {
     const page = Math.max(1, paletteTop - 1);
-    const result = reduce(state, key, { commands: COMMAND_INFOS, page, paletteTop, paletteCount });
+    const result = reduce(state, key, {
+      commands: COMMAND_INFOS,
+      page,
+      paletteTop,
+      paletteCount,
+      foldRows,
+      rowMap,
+      resolveItems: currentItems,
+    });
     state = result.state;
 
     switch (result.action?.kind) {
@@ -252,6 +359,20 @@ export async function startTui(opts: TuiOptions): Promise<void> {
         transcript.clear();
         state.scroll = 0;
         return;
+      case 'copy': {
+        // Sélection souris terminée : copie via OSC 52 (presse-papiers terminal).
+        const sel = state.selection;
+        if (sel) {
+          const view = transcript.view();
+          const a = Math.min(sel.from, sel.to);
+          const b = Math.max(sel.from, sel.to);
+          const text = view.lines.slice(a, b + 1).map(stripAnsi).join('\n');
+          screen.setClipboard(text);
+          transcript.write(`${paint(C.faint, `copié ${b - a + 1} ligne(s) dans le presse-papiers`)}\n`);
+        }
+        requestFrame();
+        return;
+      }
       default:
         return;
     }
@@ -300,7 +421,10 @@ export async function startTui(opts: TuiOptions): Promise<void> {
   }
 
   if (opts.banner) transcript.write(opts.banner);
-  transcript.write(`${paint(C.dim, 'Entrée envoie · / ouvre les commandes · Ctrl+C interrompt')}\n`);
+  transcript.write(
+    `${paint(C.dim, 'Entrée envoie · / ouvre les commandes · Ctrl+C interrompt · glisser-souris copie (OSC 52) · Ctrl+Shift+V colle')}\n`,
+  );
+  await loadSessionItems();
   render();
 
   if (opts.initialPrompt?.trim()) await runAgent(opts.initialPrompt.trim());

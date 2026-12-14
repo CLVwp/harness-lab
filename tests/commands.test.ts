@@ -31,7 +31,8 @@ async function setup(turns = 3): Promise<CommandContext> {
   return {
     agent,
     tools: createDefaultTools(),
-    session,
+    sessionRef: { current: session },
+    resumeSession: async (id) => `resume factice: ${id}`,
     provider: 'mock',
     model: 'mock-1',
     contextBudget: 4000,
@@ -67,7 +68,7 @@ test('/context expose tokens, budget et session', async () => {
   assert.match(text, /messages\s+:\s+7/);
   assert.match(text, /budget 4000/);
   assert.match(text, /read-only/);
-  assert.ok(text.includes(ctx.session!.id));
+  assert.ok(text.includes(ctx.sessionRef.current!.id));
 });
 
 test('/compact resume les vieux tours et reecrit la session', async () => {
@@ -82,7 +83,7 @@ test('/compact resume les vieux tours et reecrit la session', async () => {
   assert.ok(ctx.agent.messages.some((m) => m.content.includes('RESUME FACTICE')));
   assert.equal(ctx.agent.messages[0].role, 'system');
 
-  const raw = await readFile(ctx.session!.file, 'utf8');
+  const raw = await readFile(ctx.sessionRef.current!.file, 'utf8');
   assert.ok(!raw.includes('SYSTEME'), 'le prompt systeme ne doit pas etre persiste');
 });
 
@@ -100,7 +101,7 @@ test('/clear vide la conversation mais garde le systeme', async () => {
   assert.equal(ctx.agent.messages.length, 1);
   assert.equal(ctx.agent.messages[0].role, 'system');
 
-  const reopened = await SessionStore.open(ctx.sessionDir, ctx.session!.id);
+  const reopened = await SessionStore.open(ctx.sessionDir, ctx.sessionRef.current!.id);
   assert.equal(reopened.messages.length, 0);
 });
 
@@ -108,7 +109,7 @@ test('/exit demande la sortie, /sessions liste les sessions', async () => {
   const ctx = await setup(1);
   assert.equal((await dispatchCommand('/exit', ctx))?.exit, true);
   const text = (await dispatchCommand('/sessions', ctx))?.render ?? '';
-  assert.ok(text.includes(ctx.session!.id));
+  assert.ok(text.includes(ctx.sessionRef.current!.id));
 });
 
 test('/mode change le mode de permissions, /context le refleter', async () => {
@@ -129,8 +130,8 @@ test('/bash affiche l\'historique des commandes avec stats', async () => {
   const ctx = await setup(1);
   assert.match((await dispatchCommand('/bash', ctx))?.render ?? '', /aucune commande/);
 
-  ctx.session!.recordBash({ cmd: 'npm test', code: 0, ms: 1200, outBytes: 4096, timedOut: false });
-  ctx.session!.recordBash({ cmd: 'git pus', code: 1, ms: 300, outBytes: 128, timedOut: false });
+  ctx.sessionRef.current!.recordBash({ cmd: 'npm test', code: 0, ms: 1200, outBytes: 4096, timedOut: false });
+  ctx.sessionRef.current!.recordBash({ cmd: 'git pus', code: 1, ms: 300, outBytes: 128, timedOut: false });
   const text = (await dispatchCommand('/bash', ctx))?.render ?? '';
   assert.match(text, /2 commande\(s\)/);
   assert.match(text, /durée cumulée 1\.5 s/);

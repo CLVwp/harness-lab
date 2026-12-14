@@ -7,7 +7,7 @@
  */
 
 import type { AgentEvent } from '../harness/agent.ts';
-import { C, paint } from './ansi.ts';
+import { C, FOLD_CLOSE, FOLD_OPEN, paint } from './ansi.ts';
 
 export type Renderer = {
   handle(event: AgentEvent): void;
@@ -42,8 +42,12 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     out.write(text);
   };
 
+  let foldSeq = 0;
+
   const ensureNewline = () => {
     if (reasoningOpen) {
+      // Ferme le bloc pliable de reflexion avant de passer a la suite.
+      write(`${FOLD_CLOSE}r${FOLD_CLOSE}\n`);
       write('\n');
       reasoningOpen = false;
     }
@@ -75,7 +79,9 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           if (!showReasoning) break;
           if (!reasoningOpen) {
             ensureNewline();
-            write(dim('(reflexion) '));
+            // Bloc pliable : tout le thinking vit entre les marqueurs de fold.
+            write(`${FOLD_OPEN}r${FOLD_OPEN}\n`);
+            write(dim('(réflexion) '));
             reasoningOpen = true;
           }
           write(dim(event.delta));
@@ -93,7 +99,21 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           if (quiet) break;
           ensureNewline();
           const mark = event.ok ? okC('\u2713') : errC('\u2717');
-          write(`  ${mark} ${dim(event.preview || '(vide)')} ${dim(`[${event.ms} ms]`)}\n`);
+          const lines = event.content.split('\n');
+          if (lines.length <= 3) {
+            write(`  ${mark} ${dim(event.preview || '(vide)')} ${dim(`[${event.ms} ms]`)}\n`);
+          } else {
+            // Sortie longue = bloc pliable : le contenu complet est dans le
+            // transcript, replié par défaut (clic pour déplier). Le marqueur
+            // "[... sortie tronquée : N caracteres omis ...]" reste visible
+            // dans le bloc : c'est lui qui explique la troncature.
+            foldSeq += 1;
+            const id = `t${foldSeq}`;
+            write(`${FOLD_OPEN}${id}${FOLD_OPEN}\n`);
+            write(`  ${mark} ${dim(lines[0])} ${dim(`[${event.ms} ms]`)}\n`);
+            for (const line of lines.slice(1)) write(`${line}\n`);
+            write(`${FOLD_CLOSE}${id}${FOLD_CLOSE}\n`);
+          }
           break;
         }
 

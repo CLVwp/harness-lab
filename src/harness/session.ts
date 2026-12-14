@@ -27,6 +27,12 @@ export type SessionMeta = {
  * combien de temps, et combien de sortie — sans réécrire de fichier de log
  * à côté (le buffer de session suffit, voir `flush`).
  */
+export type SessionInfo = SessionMeta & {
+  bytes: number;
+  messages: number;
+  firstUser: string | null;
+};
+
 export type BashRecord = {
   at: string;
   cmd: string;
@@ -111,25 +117,59 @@ export class SessionStore {
   }
 
   static async list(dir: string): Promise<SessionMeta[]> {
+    return (await SessionStore.inspect(dir)).map(({ id, createdAt, cwd, provider, model }) => ({
+      id,
+      createdAt,
+      cwd,
+      provider,
+      model,
+    }));
+  }
+
+  /**
+   * Résumé de chaque session pour le menu /sessions : métadonnées + taille du
+   * fichier + nombre de messages + aperçu du premier prompt utilisateur (pour
+   * reconnaître une session sans l'ouvrir).
+   */
+  static async inspect(dir: string): Promise<SessionInfo[]> {
     let files: string[] = [];
     try {
       files = await readdir(dir);
     } catch {
       return [];
     }
-    const metas: SessionMeta[] = [];
+    const out: SessionInfo[] = [];
     for (const file of files.filter((f) => f.endsWith('.jsonl'))) {
       try {
-        const head = (await readFile(join(dir, file), 'utf8')).split('\n')[0];
-        const record = JSON.parse(head) as Record0;
-        if (record.t === 'meta') {
-          metas.push({ id: record.id, createdAt: record.createdAt, cwd: record.cwd, provider: record.provider, model: record.model });
+        const full = join(dir, file);
+        const text = await readFile(full, 'utf8');
+        let meta: SessionMeta | undefined;
+        let messages = 0;
+        let firstUser: string | null = null;
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          let record: Record0;
+          try {
+            record = JSON.parse(line) as Record0;
+          } catch {
+            continue;
+          }
+          if (record.t === 'meta') meta = { id: record.id, createdAt: record.createdAt, cwd: record.cwd, provider: record.provider, model: record.model };
+          else if (record.t === 'message') {
+            messages += 1;
+            if (!firstUser && record.m.role === 'user' && typeof record.m.content === 'string') {
+              firstUser = record.m.content.replace(/\s+/g, ' ').trim().slice(0, 60);
+            }
+          }
+        }
+        if (meta) {
+          out.push({ ...meta, bytes: Buffer.byteLength(text, 'utf8'), messages, firstUser });
         }
       } catch {
-        // session illisible : ignoree
+        // session illisible : ignorée
       }
     }
-    return metas.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   /**

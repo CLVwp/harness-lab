@@ -87,6 +87,8 @@ async function setup() {
     banner: 'BANNIERE\n',
     commandCtx: {
       tools,
+      sessionRef: { current: undefined },
+      resumeSession: async (id) => `resume factice: ${id}`,
       provider: 'mock',
       model: 'mock-1',
       contextBudget: 3000,
