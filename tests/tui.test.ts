@@ -81,7 +81,7 @@ test('la palette ne s ouvre que sur le nom de commande, pas sur ses arguments', 
 });
 
 test('taper / co puis Tab complete, les fleches choisissent, Entree execute', () => {
-  const { state, submits } = play(initialState(), ['/', 'c', 'o']);
+  const { state } = play(initialState(), ['/', 'c', 'o']);
   assert.equal(state.input, '/co');
 
   const completed = play(state, ['\t']).state;

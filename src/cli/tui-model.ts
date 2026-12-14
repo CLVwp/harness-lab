@@ -176,7 +176,7 @@ export function reduce(state: TuiState, key: Key, opts: ReduceOpts): { state: Tu
       const step = key.name === 'up' ? -1 : 1;
       // -1 = la ligne qu'on etait en train d'ecrire.
       const from = next.historyIndex === -1 ? next.history.length : next.historyIndex;
-      const to = Math.min(next.history.length, Math.max(0, from + (key.name === 'up' ? -1 : 1)));
+      const to = Math.min(next.history.length, Math.max(0, from + step));
       next.historyIndex = to >= next.history.length ? -1 : to;
       next.input = next.historyIndex === -1 ? '' : next.history[next.historyIndex];
       next.cursor = next.input.length;

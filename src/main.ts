@@ -94,23 +94,37 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  // parseArgs type chaque valeur en `string | boolean | (string|boolean)[]` :
+  // on reestreint selon le type declare de l'option, sans cast.
+  type FlagValue = string | boolean | (string | boolean)[] | undefined;
+  const str = (v: FlagValue): string | undefined => (typeof v === 'string' ? v : undefined);
+  const bool = (v: FlagValue): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
+  const num = (v: FlagValue): number | undefined => {
+    const s = str(v);
+    return s !== undefined ? Number(s) : undefined;
+  };
+
   const cfg = resolveConfig({
-    provider: flags.provider,
-    model: flags.model,
-    baseUrl: flags['base-url'],
-    apiKey: flags['api-key'],
-    cwd: flags.cwd,
-    contextBudget: flags['context-budget'] ? Number(flags['context-budget']) : undefined,
-    maxSteps: flags['max-steps'] ? Number(flags['max-steps']) : undefined,
-    think: flags.think === undefined ? undefined : !/^(off|false|0|no)$/i.test(flags.think),
+    provider: str(flags.provider),
+    model: str(flags.model),
+    baseUrl: str(flags['base-url']),
+    apiKey: str(flags['api-key']),
+    cwd: str(flags.cwd),
+    contextBudget: num(flags['context-budget']),
+    maxSteps: num(flags['max-steps']),
+    think: (() => {
+      const t = str(flags.think);
+      return t === undefined ? undefined : !/^(off|false|0|no)$/i.test(t);
+    })(),
   });
 
   const provider = buildProvider(cfg);
   const tools = createDefaultTools();
   const registry = createToolRegistry(tools);
-  const policyMode = normalizeMode(flags.mode ?? (flags['read-only'] ? 'read-only' : flags.yolo ? 'auto' : 'default'));
+  const modeFlag = str(flags.mode);
+  const policyMode = normalizeMode(modeFlag ?? (bool(flags['read-only']) ? 'read-only' : bool(flags.yolo) ? 'auto' : 'default'));
   if (!policyMode) {
-    process.stderr.write(`mode inconnu: ${flags.mode}\nmodes: ${Object.keys(MODE_INFO).join(', ')}\n`);
+    process.stderr.write(`mode inconnu: ${modeFlag}\nmodes: ${Object.keys(MODE_INFO).join(', ')}\n`);
     return 2;
   }
   // Objet mutable partage : /mode le change sans que rien d'autre ne le sache.
@@ -126,10 +140,11 @@ async function main(): Promise<number> {
   // --- Session : creee, ou reprise.
   let session: SessionStore | undefined;
   let history: Message[] = [];
-  if (!flags['no-session']) {
+  const resume = str(flags.resume);
+  if (!bool(flags['no-session'])) {
     try {
-      if (flags.resume) {
-        session = await SessionStore.open(cfg.sessionDir, flags.resume);
+      if (resume) {
+        session = await SessionStore.open(cfg.sessionDir, resume);
         history = session.messages.slice();
       } else {
         session = await SessionStore.create(cfg.sessionDir, {
@@ -152,10 +167,11 @@ async function main(): Promise<number> {
   });
 
   const approvalBridge = createApprovalBridge();
-  const printMode = flags.print !== undefined || parsed.positionals.length > 0;
+  const printFlag = str(flags.print);
+  const printMode = printFlag !== undefined || parsed.positionals.length > 0;
   // La TUI n'a de sens que sur un vrai terminal : en pipe (`|`, CI, redirection)
   // on garde le REPL ligne a ligne, qui fonctionne, lui.
-  const tui = !printMode && !flags['no-tui'] && process.stdin.isTTY === true && process.stdout.isTTY === true;
+  const tui = !printMode && !bool(flags['no-tui']) && process.stdin.isTTY === true && process.stdout.isTTY === true;
   const logTarget: { sink: ((text: string) => void) | null } = { sink: null };
 
   const agent = createAgent({
@@ -175,13 +191,13 @@ async function main(): Promise<number> {
     nonInteractive: printMode,
     session,
     io,
-    tokenBudget: flags['token-budget'] ? Number(flags['token-budget']) : undefined,
+    tokenBudget: num(flags['token-budget']),
     log: (text: string) => (logTarget.sink ?? ((t: string) => process.stderr.write(t)))(text),
   });
 
   const prompt =
-    flags.print !== undefined
-      ? String(flags.print)
+    printFlag !== undefined
+      ? printFlag
       : parsed.positionals.length > 0
         ? parsed.positionals.join(' ')
         : undefined;
@@ -204,8 +220,8 @@ async function main(): Promise<number> {
   }
 
   const renderer = createRenderer({
-    color: flags['no-color'] ? false : undefined,
-    showReasoning: flags['show-reasoning'],
+    color: bool(flags['no-color']) ? false : undefined,
+    showReasoning: bool(flags['show-reasoning']),
   });
 
   const env = loadPlatform(cfg.cwd);
@@ -237,7 +253,7 @@ async function main(): Promise<number> {
       approvalBridge,
       banner: `${banner}\n`,
       initialPrompt: prompt,
-      showReasoning: flags['show-reasoning'],
+      showReasoning: bool(flags['show-reasoning']),
       logTarget,
       commandCtx,
     });

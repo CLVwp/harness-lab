@@ -50,7 +50,10 @@ const CONTROLS: Record<number, Key> = {
   23: { name: 'ctrl-w' },
 };
 
-const CSI_KEYS: Record<string, Key['name']> = {
+/** Touches sans payload : seules les sequences CSI peuvent produire celles-la. */
+type SimpleKeyName = Exclude<Key['name'], 'char' | 'click' | 'wheel'>;
+
+const CSI_KEYS: Record<string, SimpleKeyName> = {
   A: 'up',
   B: 'down',
   C: 'right',

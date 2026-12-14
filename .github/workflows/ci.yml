@@ -26,5 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # tsc téléchargé à la volée en CI : aucune dépendance ajoutée au repo.
-      - run: npx --yes typescript tsc --noEmit
+      # Versions épinglées à la volée (--no-save, rien n'est ajouté au repo) :
+      # typescript@latest (v7) casse le chargement de tsconfig (TS5112), et
+      # @types/node est requis par "types": ["node"] du tsconfig.
+      - run: npm install --no-save @types/node@22 typescript@5 --no-audit --no-fund
+      - run: npx --yes -p typescript@5 tsc --noEmit
