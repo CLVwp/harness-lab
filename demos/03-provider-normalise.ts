@@ -19,10 +19,10 @@ loadDotEnv();
 const which = (process.argv[2] ?? 'mock').toLowerCase();
 
 const providers: Record<string, () => Provider> = {
-  ollama: () => createOllamaProvider({ model: process.env.HARNESS_MODEL ?? 'qwen3-coder:30b' }),
+  ollama: () => createOllamaProvider({ model: process.env.HARNESS_MODEL ?? 'qwen3.5:9b-q4_K_M' }),
   openai: () =>
     createOpenAIProvider({
-      model: process.env.HARNESS_MODEL ?? 'qwen3-coder:30b',
+      model: process.env.HARNESS_MODEL ?? 'qwen3.5:9b-q4_K_M',
       baseUrl: process.env.OPENAI_BASE_URL ?? 'http://localhost:11434/v1',
       apiKey: process.env.OPENAI_API_KEY ?? 'ollama',
     }),

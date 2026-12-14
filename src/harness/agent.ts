@@ -90,7 +90,7 @@ export function createAgent(opts: AgentOptions): Agent {
   const toolTimeoutMs = opts.toolTimeoutMs ?? 120_000;
   const maxOutputChars = opts.maxOutputChars ?? 30_000;
   const log = opts.log ?? ((text: string) => process.stderr.write(text));
-  const contextBudget = Math.max(1000, opts.contextBudget ?? 24_000);
+  const contextBudget = Math.max(1000, opts.contextBudget ?? 30_000);
   const reserveOutput = Math.max(256, opts.reserveOutput ?? 2_000);
   let lastText = '';
   let stepText = '';

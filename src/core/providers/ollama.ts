@@ -77,7 +77,7 @@ export function createOllamaProvider(opts: {
   think?: boolean;
 }): Provider {
   const baseUrl = (opts.baseUrl ?? 'http://localhost:11434').replace(/\/+$/, '');
-  const defaultModel = opts.model ?? 'qwen3-coder:30b';
+  const defaultModel = opts.model ?? 'qwen3.5:9b-q4_K_M';
 
   return {
     id: 'ollama',

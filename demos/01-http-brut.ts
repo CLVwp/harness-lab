@@ -16,7 +16,7 @@ loadDotEnv();
 loadDotEnv();
 
 const baseUrl = process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434';
-const model = process.argv[2] ?? process.env.HARNESS_MODEL ?? 'qwen3-coder:30b';
+const model = process.argv[2] ?? process.env.HARNESS_MODEL ?? 'qwen3.5:9b-q4_K_M';
 
 const body = {
   model,

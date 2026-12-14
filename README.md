@@ -25,9 +25,9 @@ npm start                  # REPL interactif (TUI) avec Ollama
 ### Ollama (local, gratuit)
 
 ```bash
-ollama serve                     # si pas déjà lancé
-ollama pull qwen3.5:9b-q8_0     # un modèle "tools" (voir `ollama show <model>`)
-cp .env.example .env             # puis adapter HARNESS_MODEL
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve   # monte num_ctx (defaut: 4096), verifier avec `ollama ps`
+ollama pull qwen3.5:9b-q4_K_M               # tools + thinking, 262144 tokens natifs
+cp .env.example .env                        # puis adapter HARNESS_MODEL
 npm start
 ```
 
@@ -146,7 +146,7 @@ Options utiles : `--mode <default|accept|auto|read-only>` (alias `--yolo`,
 La ligne de prompt tient l'etat sous les yeux, et `/mode` le change a chaud :
 
 ```
-[ollama/qwen3.5:9b-q8_0 · ~2100/3200 tok · default] ›
+[ollama/qwen3.5:9b-q4_K_M · ~2100/30000 tok · default] ›
 ```
 
 ## La TUI
@@ -160,7 +160,7 @@ defilant, palette de commandes au `/`, et une barre d'etat qui ne bouge pas.
   /context   etat du contexte, du budget et des permissions
   /compact   resume les vieux tours via le modele
 › /co
-default · ollama/qwen3.5:9b · contexte ~2100/3200 ██░░░░ · session 3f2a1c
+default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░░ · session 3f2a1c
 ```
 
 | Geste | Effet |

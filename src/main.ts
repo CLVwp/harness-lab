@@ -35,7 +35,7 @@ Options:
   --resume <id>                     reprendre une session existante
   --cwd <dir>                       repertoire de travail
   --max-steps <n>                   iterations max de la boucle (defaut 20)
-  --context-budget <n>              tokens de contexte (defaut 24000)
+  --context-budget <n>              plafond total de tokens (defaut 30000, reserve sortie 4096)
   --token-budget <n>                budget total de tokens pour la session
   --think <on|off>                  activer/desactiver la reflexion du modele
   --mode <mode>                     permissions: default | accept | auto | read-only
@@ -49,7 +49,7 @@ Options:
 
 Exemples:
   npm start
-  node src/main.ts --provider openai --base-url http://localhost:11434/v1 --api-key ollama --model qwen3-coder:30b
+  node src/main.ts --provider openai --base-url http://localhost:11434/v1 --api-key ollama --model qwen3.5:9b-q4_K_M
   node src/main.ts -p "lis README.md et resume-le" --read-only
 `;
 

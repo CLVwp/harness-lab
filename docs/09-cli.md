@@ -76,7 +76,7 @@ réparer.
 CLI. Les flags gagnent, et le reste du code ne lit jamais `process.env`.
 
 ```bash
-HARNESS_PROVIDER=ollama HARNESS_MODEL=qwen3.5:9b-q8_0 HARNESS_CONTEXT_BUDGET=3200 npm start
+HARNESS_PROVIDER=ollama HARNESS_MODEL=qwen3.5:9b-q4_K_M HARNESS_CONTEXT_BUDGET=30000 npm start
 ```
 
 ## À retenir

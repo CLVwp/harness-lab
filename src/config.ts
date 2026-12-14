@@ -58,7 +58,9 @@ function num(value: string | undefined, fallback: number): number {
 }
 
 const DEFAULTS: Record<ProviderId, { model: string; baseUrl: string }> = {
-  ollama: { model: 'qwen3-coder:30b', baseUrl: 'http://localhost:11434' },
+  // qwen3.5:9b-q4_K_M : 262144 tokens natifs, tools + thinking. Sur Ollama,
+  // monter num_ctx via OLLAMA_CONTEXT_LENGTH=32768 (voir .env.example).
+  ollama: { model: 'qwen3.5:9b-q4_K_M', baseUrl: 'http://localhost:11434' },
   openai: { model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' },
   mock: { model: 'mock-1', baseUrl: '' },
 };
@@ -85,8 +87,12 @@ export function resolveConfig(overrides: ConfigOverrides = {}): AppConfig {
       DEFAULTS[providerId].model,
     baseUrl,
     apiKey,
-    contextBudget: overrides.contextBudget ?? num(env.HARNESS_CONTEXT_BUDGET, 24_000),
-    reserveOutput: num(env.HARNESS_RESERVE_OUTPUT, 2_000),
+    // Semantique : contextBudget = plafond TOTAL (contexte envoye + sortie).
+    // L'agent envoie au plus contextBudget - reserveOutput = 25904 tokens, et
+    // 25904 + 4096 = 30000 <= 32768 (OLLAMA_CONTEXT_LENGTH) : on tient dans la
+    // fenetre reelle du provider, sinon Ollama renvoie une erreur de contexte.
+    contextBudget: overrides.contextBudget ?? num(env.HARNESS_CONTEXT_BUDGET, 30_000),
+    reserveOutput: num(env.HARNESS_RESERVE_OUTPUT, 4_096),
     maxSteps: overrides.maxSteps ?? num(env.HARNESS_MAX_STEPS, 20),
     cwd,
     sessionDir: env.HARNESS_SESSION_DIR ?? join(cwd, '.harness', 'sessions'),

@@ -13,7 +13,7 @@ ait à le demander.
 │  /context   etat du contexte, du budget et des permissions      │  ← palette
 │  /compact   resume les vieux tours via le modele                │
 │ 》 /co                                                          │  ← saisie
-└ default · ollama/qwen3.5:9b · contexte ~2100/3200 ██░░░░ · session 3f2a1c ┘
+└ default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░░ · session 3f2a1c ┘
 ```
 
 ## Trois fichiers, trois responsabilités
