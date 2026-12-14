@@ -77,8 +77,7 @@ impl AppConfig {
         };
 
         let session_dir = env_string("HARNESS_SESSION_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.join(".harness").join("sessions"));
+            .map_or_else(|| cwd.join(".harness").join("sessions"), PathBuf::from);
 
         Self {
             provider,
@@ -86,7 +85,9 @@ impl AppConfig {
             session_dir,
             context_budget: env_number("HARNESS_CONTEXT_BUDGET", 30_000),
             reserve_output: env_number("HARNESS_RESERVE_OUTPUT", 4_096),
-            max_steps: env_number("HARNESS_MAX_STEPS", 20) as usize,
+            // `try_from` plutot que `as` : la variable vient de l'environnement,
+            // donc d'une valeur qu'on ne controle pas.
+            max_steps: usize::try_from(env_number("HARNESS_MAX_STEPS", 20)).unwrap_or(20),
             max_output_tokens: env_string("HARNESS_MAX_OUTPUT_TOKENS").and_then(|v| v.parse().ok()),
             temperature: Some(0.2),
             mode: env_string("HARNESS_MODE")
@@ -94,7 +95,8 @@ impl AppConfig {
                 .unwrap_or(PermissionMode::Accept),
             session: env_string("HARNESS_SESSION"),
             persist: true,
-            max_output_chars: env_number("HARNESS_MAX_OUTPUT_CHARS", 30_000) as usize,
+            max_output_chars: usize::try_from(env_number("HARNESS_MAX_OUTPUT_CHARS", 30_000))
+                .unwrap_or(30_000),
         }
     }
 

@@ -12,6 +12,9 @@ use harness::session::{BashLog, SessionStore};
 use harness::tokens::estimate_conversation_tokens;
 use harness::tools::ToolRegistry;
 use harness_core::Provider;
+// `write!`/`writeln!` sur une `String` : import anonyme pour ne pas entrer en
+// collision avec `io::Write`.
+use std::fmt::Write as _;
 use std::time::Duration;
 
 /// Ce que la commande demande a l'UI de faire.
@@ -76,28 +79,28 @@ fn help() -> String {
     ];
     let mut out = String::from("Commandes:\n");
     for (name, description) in entries {
-        out.push_str(&format!("  {name:<12} {description}\n"));
+        let _ = writeln!(out, "  {name:<12} {description}");
     }
     out.push_str("\nRaccourcis: Entree = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = defiler.\n");
     out.push_str("Souris: glisser sur le transcript selectionne AU CARACTERE et copie (OSC52).");
     out
 }
 
-fn mode(agent: &mut Agent, arg: &str) -> String {
+fn mode(agent: &Agent, arg: &str) -> String {
     let policy = agent.policy();
-    let mut guard = match policy.lock() {
-        Ok(guard) => guard,
-        Err(_) => return "politique de permissions illisible".into(),
+    let Ok(mut guard) = policy.lock() else {
+        return "politique de permissions illisible".into();
     };
     if arg.is_empty() {
         let mut out = format!("mode actuel: {}\n", guard.mode.as_str());
         for candidate in PermissionMode::all() {
             let mark = if candidate == guard.mode { '*' } else { ' ' };
-            out.push_str(&format!(
-                "  {mark}{:<10} {}\n",
+            let _ = writeln!(
+                out,
+                "  {mark}{:<10} {}",
                 candidate.as_str(),
                 candidate.info()
-            ));
+            );
         }
         return out.trim_end().to_string();
     }
@@ -128,12 +131,13 @@ fn tools(agent: &Agent, registry: &ToolRegistry) -> String {
             "ecriture"
         };
         let description: String = tool.description().chars().take(60).collect();
-        out.push_str(&format!(
-            "  {:<12} {:<9} {:<6} {description}\n",
+        let _ = writeln!(
+            out,
+            "  {:<12} {:<9} {:<6} {description}",
             tool.name(),
             kind,
             decision_str(decision)
-        ));
+        );
     }
     out.trim_end().to_string()
 }
@@ -151,12 +155,11 @@ fn context(agent: &Agent, cfg: &AppConfig) -> String {
     let mode = agent
         .policy()
         .lock()
-        .map(|p| p.mode)
-        .unwrap_or(PermissionMode::Default);
-    let session = agent
-        .session()
-        .map(|store| format!("{} ({})", store.meta.id, store.file.display()))
-        .unwrap_or_else(|| "(non persistee)".into());
+        .map_or(PermissionMode::Default, |p| p.mode);
+    let session = agent.session().map_or_else(
+        || "(non persistee)".to_string(),
+        |store| format!("{} ({})", store.meta.id, store.file.display()),
+    );
     let platform = detect(&cfg.cwd);
     format!(
         "messages      : {}\ncontexte      : ~{tokens} tokens (budget {})\nprovider      : {}\nshell         : {}\npermissions   : {} \u{2014} {}\nsession       : {session}\ncwd           : {}",
@@ -227,15 +230,16 @@ fn sessions(cfg: &AppConfig) -> String {
             .get(..16)
             .unwrap_or(&info.meta.created_at)
             .replace('T', " ");
-        out.push_str(&format!(
-            "  {}  {created}  {}/{}  {} msg  {} o\n    {}\n",
+        let _ = writeln!(
+            out,
+            "  {}  {created}  {}/{}  {} msg  {} o\n    {}",
             info.meta.id,
             info.meta.provider,
             info.meta.model,
             info.messages,
             info.bytes,
             info.first_user.unwrap_or_default()
-        ));
+        );
     }
     out.push_str("\nreprendre : /resume <id>");
     out
@@ -260,14 +264,19 @@ fn resume(agent: &mut Agent, cfg: &AppConfig, arg: &str) -> String {
                 .collect();
             let count = history.len();
             agent.set_history(history);
+            // `store` n'est plus utilise apres : on le deplace au lieu de
+            // cloner un `Arc` qui n'a qu'un proprietaire.
             let store = std::sync::Arc::new(store);
-            agent.set_session(Some(store.clone()));
+            agent.set_session(Some(store));
             format!("session reprise : {} ({count} messages)", meta.id)
         }
         Err(error) => format!("session {} illisible: {error}", meta.id),
     }
 }
 
+// Les `as f64` de ce bloc ne servent qu'a produire un affichage lisible
+// (« 12.3 Mo », « 2.4 s ») : la perte de precision est le but, pas un accident.
+#[allow(clippy::cast_precision_loss)]
 fn bash(agent: &Agent) -> String {
     let Some(store) = agent.session() else {
         return "aucune session : pas d'historique bash".into();
@@ -300,19 +309,17 @@ fn bash(agent: &Agent) -> String {
         out.push_str(&format_bash(entry, &bytes));
     }
     out.push_str("\nrecentes:\n");
-    for entry in log
-        .iter()
-        .rev()
-        .take(10)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
+    // Les 10 dernieres, dans l'ordre chronologique : une tranche sur la fin
+    // suffit, la ou `rev().take(10).collect().into_iter().rev()` allouait une
+    // `Vec` de references pour rien.
+    for entry in &log[log.len().saturating_sub(10)..] {
         out.push_str(&format_bash(entry, &bytes));
     }
     out
 }
 
+// Meme raison que `bash` : formatage lisible d'une duree.
+#[allow(clippy::cast_precision_loss)]
 fn format_bash(entry: &BashLog, bytes: &dyn Fn(usize) -> String) -> String {
     let status = if entry.timed_out {
         "TIMEOUT".to_string()
@@ -343,8 +350,7 @@ fn ssd(cfg: &AppConfig) -> String {
             cfg.cwd.display()
         ),
     };
-    let result =
-        harness::tools::bash::run_shell(&command, &cfg.cwd, Duration::from_millis(15_000), None);
+    let result = harness::tools::bash::run_shell(&command, &cfg.cwd, Duration::from_secs(15), None);
     let all = format!("{}\n{}", result.stdout, result.stderr);
     let interesting: Vec<&str> = all
         .lines()

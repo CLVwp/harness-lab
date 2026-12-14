@@ -23,7 +23,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 const ARGS_PREVIEW: usize = 120;
 
@@ -61,17 +61,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn spawn(cfg: AppConfig) -> io::Result<Self> {
+    /// Creer deux canaux et lancer un thread ne peut pas echouer : un
+    /// `io::Result` ici obligeait chaque appelant a un `?` mensonger.
+    pub fn spawn(cfg: AppConfig) -> Self {
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (out_tx, out_rx) = channel::<Out>();
         let abort = Arc::new(AtomicBool::new(false));
         let abort_thread = abort.clone();
-        std::thread::spawn(move || run(cfg, cmd_rx, out_tx, abort_thread));
-        Ok(Self {
+        // `cfg` reste la propriete du thread ; `run` le prete a `build`.
+        std::thread::spawn(move || run(&cfg, cmd_rx, out_tx, abort_thread));
+        Self {
             cmd: cmd_tx,
             out: out_rx,
             abort,
-        })
+        }
     }
 
     pub fn send(&self, line: impl Into<String>) {
@@ -87,11 +90,10 @@ impl Engine {
     }
 
     /// Non bloquant : la boucle de rendu ne doit jamais attendre le moteur.
+    /// Un canal casse se lit comme "plus rien a venir" — l'UI ne panique pas
+    /// parce que le thread est mort avant elle.
     pub fn try_recv(&self) -> Option<Out> {
-        match self.out.try_recv() {
-            Ok(out) => Some(out),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
-        }
+        self.out.try_recv().ok()
     }
 }
 
@@ -120,8 +122,7 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
     let session = open_session(cfg, notify);
     let history: Vec<Message> = session
         .as_ref()
-        .map(|store| store.messages())
-        .unwrap_or_default()
+        .map_or_default(|store| store.messages())
         .into_iter()
         .filter(|message| message.role() != Role::System)
         .collect();
@@ -142,11 +143,13 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
         policy: cfg.policy(),
         approve,
         non_interactive: false,
-        abort: abort.clone(),
+        abort,
         session: session.clone(),
         log: None,
         max_output_chars: cfg.max_output_chars,
     });
+    // `run` remplace ce drapeau par celui qu'il partage avec l'UI : celui cree
+    // ici ne sert qu'au mode non interactif, ou l'annulation vient du signal.
     agent.set_session(session);
     Runtime {
         agent,
@@ -155,7 +158,7 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
     }
 }
 
-fn run(cfg: AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBool>) {
+fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBool>) {
     let notify = |text: String| {
         let _ = out.send(Out::Note(text));
     };
@@ -185,22 +188,22 @@ fn run(cfg: AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBo
         mut agent,
         provider,
         registry,
-    } = build(&cfg, &notify, Some(approve));
+    } = build(cfg, &notify, Some(approve));
     // L'UI partage le drapeau d'annulation : Ctrl+C doit couper un appel HTTP
     // en cours, pas attendre la fin du tour.
     agent.set_abort(abort);
 
-    let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+    let _ = out.send(Out::Status(status_line(cfg, &agent)));
 
     while let Ok(command) = cmd.recv() {
         match command {
             Cmd::Shutdown => break,
             Cmd::Line(line) if line.trim().is_empty() => {}
             Cmd::Line(line) if line.trim_start().starts_with('/') => {
-                match commands::dispatch(&line, &mut agent, &cfg, &registry, provider.as_ref()) {
+                match commands::dispatch(&line, &mut agent, cfg, &registry, provider.as_ref()) {
                     Some(commands::Outcome::Render(text)) => {
                         let _ = out.send(Out::Line(format!("\n{text}\n")));
-                        let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+                        let _ = out.send(Out::Status(status_line(cfg, &agent)));
                     }
                     Some(commands::Outcome::Exit) => break,
                     None => {
@@ -218,7 +221,7 @@ fn run(cfg: AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBo
                 let sink = out.clone();
                 agent.send(&line, &mut |event| forward(event, &sink));
                 let _ = out.send(Out::Busy(false));
-                let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+                let _ = out.send(Out::Status(status_line(cfg, &agent)));
             }
         }
     }
@@ -233,13 +236,13 @@ fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
                 return ControlFlow::Break(());
             }
         }
-        // La reflexion n'est pas peinte : elle double le texte utile et rend la
-        // selection penible. Elle reste dans la session JSONL.
-        AgentEvent::Reasoning { .. } => {}
         AgentEvent::TurnStart { step } if step > 1 => {
             let _ = out.send(Out::Line(format!("\n\u{00B7} etape {step}\n")));
         }
-        AgentEvent::TurnStart { .. } => {}
+        // La reflexion n'est pas peinte : elle double le texte utile et rend la
+        // selection penible. Elle reste dans la session JSONL. Le premier tour
+        // n'annonce pas d'etape : ce serait du bruit avant la premiere reponse.
+        AgentEvent::Reasoning { .. } | AgentEvent::TurnStart { .. } => {}
         AgentEvent::ToolRequest { call, args_ok } => {
             let suffix = if args_ok {
                 ""
@@ -340,7 +343,11 @@ fn open_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionS
 /// Mode non interactif : on envoie un prompt, on imprime la reponse, on sort.
 /// Les outils et l'etat de session restent visibles sur stderr, pour garder
 /// stdout propre (pipe, redirection, `| jq`).
-pub fn run_once(cfg: &AppConfig, prompt: &str) -> io::Result<()> {
+///
+/// Pas de `Result` : toutes les ecritures sont volontairement ignorees (un
+/// stdout ferme, `| head`, ne doit pas transformer l'agent en panic). Rendre un
+/// `Result` toujours `Ok` promettait une erreur qui ne peut pas arriver.
+pub fn run_once(cfg: &AppConfig, prompt: &str) {
     use std::io::Write;
 
     let notify = |text: String| eprintln!("  \u{00B7} {text}");
@@ -395,7 +402,6 @@ pub fn run_once(cfg: &AppConfig, prompt: &str) -> io::Result<()> {
     });
     let _ = out.write_all(b"\n");
     let _ = out.flush();
-    Ok(())
 }
 
 pub fn status_line(cfg: &AppConfig, agent: &Agent) -> String {
@@ -403,8 +409,7 @@ pub fn status_line(cfg: &AppConfig, agent: &Agent) -> String {
     let mode = agent
         .policy()
         .lock()
-        .map(|policy| policy.mode)
-        .unwrap_or(PermissionMode::Default);
+        .map_or(PermissionMode::Default, |policy| policy.mode);
     format!(
         "{} \u{00B7} {} \u{00B7} ~{tokens} tok",
         cfg.label(),
@@ -460,7 +465,7 @@ mod tests {
     fn un_tour_traverse_le_moteur_et_revient_en_texte() {
         let dir = temp_dir("tour");
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        let engine = Engine::spawn(mock_config(dir.join("sessions")));
 
         engine.send("bonjour");
         let mut text = String::new();
@@ -497,7 +502,7 @@ mod tests {
     fn une_commande_garde_le_moteur_hors_du_modele() {
         let dir = temp_dir("cmd");
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        let engine = Engine::spawn(mock_config(dir.join("sessions")));
         engine.send("/help");
         let mut seen = String::new();
         let start = Instant::now();
@@ -516,7 +521,7 @@ mod tests {
     fn une_commande_en_erreur_le_dit_dans_le_transcript() {
         let dir = temp_dir("nope");
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        let engine = Engine::spawn(mock_config(dir.join("sessions")));
         engine.send("/mode bancal");
         let mut seen = String::new();
         let start = Instant::now();

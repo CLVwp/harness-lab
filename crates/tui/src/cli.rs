@@ -77,7 +77,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
                 cfg.cwd = dir;
             }
-            "--max-steps" => cfg.max_steps = number(args, &mut index, arg)? as usize,
+            // `try_from` : un `--max-steps` a 2^40 tient dans un `u64` mais pas
+            // dans un `usize` 32 bits, et une troncature donnerait une limite
+            // absurde sans le dire.
+            "--max-steps" => {
+                cfg.max_steps = usize::try_from(number(args, &mut index, arg)?)
+                    .map_err(|_| format!("{arg} depasse la taille d'un usize"))?;
+            }
             "--context-budget" => cfg.context_budget = number(args, &mut index, arg)?,
             "--mode" => {
                 let raw = value(args, &mut index, arg)?;
@@ -114,7 +120,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+        list.iter().map(ToString::to_string).collect()
     }
 
     #[test]

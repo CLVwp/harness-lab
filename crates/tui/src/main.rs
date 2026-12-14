@@ -11,6 +11,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod engine;
+mod term;
 mod transcript;
 mod ui;
 
@@ -18,35 +19,13 @@ use app::{Action, App};
 use engine::{Engine, Out};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind,
-};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::terminal::enable_raw_mode;
 use std::io;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-/// Filet : si le process meurt ailleurs (panic), on rend le terminal utilisable.
-/// Un shell casse laisse bien plus de degats qu'un cadre mal peint.
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-    }
-}
-
-fn main() -> io::Result<()> {
+fn main() {
     // Les arguments d'abord : une erreur de frappe doit sortir AVANT de prendre
     // le terminal en otage.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,25 +43,35 @@ fn main() -> io::Result<()> {
     };
     if cli.help {
         println!("{}", cli::HELP);
-        return Ok(());
+        return;
     }
     if let Some(prompt) = cli.prompt.clone() {
-        return engine::run_once(&cli.cfg, &prompt);
+        engine::run_once(&cli.cfg, &prompt);
+        return;
     }
-    run_tui(cli.cfg)
+    if let Err(error) = run_tui(cli.cfg) {
+        // Sans console (stdout redirige, CI, pipe), crossterm ne peut pas
+        // passer en mode brut. Le dire clairement vaut mieux qu'un
+        // `Error: os error 1` et un terminal a moitie pris.
+        eprintln!("harness: la TUI a besoin d'un terminal interactif ({error})");
+        eprintln!("sans terminal : harness -p \"ta question\"");
+        std::process::exit(1);
+    }
 }
 
 fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
-    let engine = Engine::spawn(cfg)?;
+    let engine = Engine::spawn(cfg);
 
+    // Le hook avant tout le reste : une panique en pleine prise du terminal
+    // doit deja savoir le rendre.
+    term::hook_panic();
     enable_raw_mode()?;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
-    let _guard = Guard;
+    if let Err(error) = term::enter(&mut io::stdout()) {
+        // Entree a moitie faite : le garde n'existe pas encore, on repare.
+        term::restore();
+        return Err(error);
+    }
+    let _guard = term::Guard;
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let size = terminal.size()?;
@@ -129,6 +118,11 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
         }
         if !text.is_empty() {
             app.push_line(&text);
+        }
+        // Une notice qui expire doit partir toute seule : personne n'appuie sur
+        // une touche pour faire disparaitre un message de deux secondes.
+        if app.tick() {
+            dirty = true;
         }
         if quitting {
             break;
@@ -180,8 +174,20 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
             Event::Paste(text) => app.paste(&text),
             // Redimensionnement : le transcript se recoupe a la nouvelle largeur
             // (une ligne d'ecran = une ligne de transcript, sinon la selection
-            // au caractere redeviendrait fausse).
-            Event::Resize(width, _) => app.set_width(width as usize),
+            // au caractere redeviendrait fausse). Le `clear` est la pour le
+            // terminal, pas pour nous : il garde des cellules de l'ancienne
+            // taille et le cadre se retrouve avec des trous.
+            Event::Resize(width, _) => {
+                app.set_width(width as usize);
+                // Les colonnes de la selection pointaient sur l'ancien
+                // recoupage : elles ne veulent plus rien dire.
+                app.selection = None;
+                terminal.clear()?;
+            }
+            // Retour dans la fenetre (alt-tab, autre bureau, terminal minimise).
+            // Rien ne garantit que ce qui est affiche est encore ce qu'on a
+            // peint : on jette le cache de ratatui et on repeint tout.
+            Event::FocusGained => terminal.clear()?,
             _ => {}
         }
     }
@@ -249,7 +255,7 @@ mod tests {
     fn un_tour_complet_s_affiche_dans_le_cadre() {
         let dir = std::env::temp_dir().join(format!("harness-screen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        let engine = Engine::spawn(mock_config(dir.join("sessions")));
         let mut app = App::new(60, 10);
         app.push_line(banner());
 

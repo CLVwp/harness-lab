@@ -55,6 +55,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // --- Ligne de saisie : le curseur est place a la colonne du caractere.
     // Pendant une approbation, la ligne montre la question et oui/non : la
     // saisie reprend apres la reponse.
+    // Deux colonnes sont prises par le chevron : c'est la place qui reste pour
+    // le texte, et c'est elle qui decide du defilement horizontal.
+    let (visible, offset) = app.input_window((chunks[1].width as usize).saturating_sub(2));
     let prompt = match &app.pending {
         Some(question) => Line::from(vec![
             Span::styled("?", accent()),
@@ -66,7 +69,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ]),
         None => Line::from(vec![
             Span::styled("\u{203A} ", accent()),
-            Span::raw(app.input_string()),
+            Span::raw(visible),
         ]),
     };
     frame.render_widget(Paragraph::new(prompt), chunks[1]);
@@ -76,7 +79,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .saturating_add(if app.pending.is_some() {
             0
         } else {
-            app.cursor as u16
+            // `try_from` : la position est un `usize`, la geometrie un `u16`.
+            // Saturer envoie le curseur au bord droit, ce que fait deja le
+            // `min` juste apres ; tronquer le ferait sauter au bord gauche.
+            u16::try_from(app.cursor - offset).unwrap_or(u16::MAX)
         });
     frame.set_cursor_position(Position::new(
         col.min(chunks[1].right().saturating_sub(1)),
@@ -191,6 +197,19 @@ mod tests {
         assert_eq!(
             app.viewport, 4,
             "le modele connait la hauteur reelle du transcript"
+        );
+    }
+
+    #[test]
+    fn un_prompt_plus_long_que_l_ecran_defile_a_gauche() {
+        let mut app = App::new(8, 4);
+        app.input = "0123456789".chars().collect();
+        app.cursor = app.input.len();
+        let frame = render(&mut app, 8, 4);
+        let input = frame.lines().nth(2).unwrap_or("").to_string();
+        assert_eq!(
+            input, "\u{203A} 56789",
+            "la fin de la saisie reste visible, avec le curseur dedans"
         );
     }
 

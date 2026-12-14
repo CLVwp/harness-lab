@@ -82,6 +82,33 @@ impl App {
         }
     }
 
+    /// A appeler a chaque tour de boucle : retire la notice arrivee a echeance
+    /// et dit s'il faut repeindre. `notice_text` seul ne suffit pas — il cache
+    /// le message, mais l'ecran garde le dernier rendu.
+    pub fn tick(&mut self) -> bool {
+        match &self.notice {
+            Some((_, until)) if Instant::now() >= *until => {
+                self.notice = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Fenetre horizontale sur la ligne de saisie : (texte visible, decalage).
+    /// Sans elle, un prompt plus long que l'ecran disparait a droite et le
+    /// curseur se collait au bord : on tapait dans le vide.
+    pub fn input_window(&self, width: usize) -> (String, usize) {
+        if width == 0 {
+            return (String::new(), self.cursor);
+        }
+        // Une colonne reste libre pour le curseur : la placer sur la derniere
+        // case de la ligne marche, mais il n'y a plus de place pour le
+        // caractere qui suit.
+        let start = self.cursor.saturating_sub(width - 1);
+        (self.input.iter().skip(start).take(width).collect(), start)
+    }
+
     pub fn input_string(&self) -> String {
         self.input.iter().collect()
     }
@@ -131,8 +158,8 @@ impl App {
         // ecrit dans la ligne de saisie en repondant a une question.
         if self.pending.is_some() {
             return match key.code {
-                KeyCode::Char('y') | KeyCode::Char('o') | KeyCode::Enter => Action::Approve(true),
-                KeyCode::Char('n') | KeyCode::Char('a') | KeyCode::Esc => Action::Approve(false),
+                KeyCode::Char('y' | 'o') | KeyCode::Enter => Action::Approve(true),
+                KeyCode::Char('n' | 'a') | KeyCode::Esc => Action::Approve(false),
                 _ => Action::None,
             };
         }
@@ -157,8 +184,7 @@ impl App {
                 let cut = head
                     .iter()
                     .rposition(|c| c.is_whitespace())
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .map_or(0, |i| i + 1);
                 self.input.drain(cut..self.cursor);
                 self.cursor = cut;
                 Action::None
@@ -431,5 +457,33 @@ mod tests {
         assert_eq!(app.scroll, 0);
         app.on_key(key(KeyCode::PageDown), 4);
         assert_eq!(app.scroll, 0, "on ne descend pas sous le present");
+    }
+
+    #[test]
+    fn la_saisie_longue_defile_au_lieu_de_disparaitre() {
+        let mut app = App::new(20, 4);
+        for c in "abcdefghij".chars() {
+            app.on_key(key(KeyCode::Char(c)), 4);
+        }
+        let (visible, offset) = app.input_window(5);
+        assert_eq!((visible.as_str(), offset), ("ghij", 6));
+        assert!(
+            app.cursor - offset < 5,
+            "le curseur doit rester dans la fenetre, sinon on tape dans le vide"
+        );
+        // La fin du texte recule quand on revient au debut.
+        app.on_key(key(KeyCode::Home), 4);
+        let (visible, offset) = app.input_window(5);
+        assert_eq!((visible.as_str(), offset), ("abcde", 0));
+    }
+
+    #[test]
+    fn la_notice_s_efface_toute_seule_et_demande_un_rendu() {
+        let mut app = app();
+        app.notice = Some(("copie".into(), Instant::now()));
+        assert!(app.notice_text().is_none(), "deja echue");
+        assert!(app.tick(), "l'ecran doit etre repeint quand elle expire");
+        assert!(app.notice.is_none());
+        assert!(!app.tick(), "une seule fois : le second tour est propre");
     }
 }

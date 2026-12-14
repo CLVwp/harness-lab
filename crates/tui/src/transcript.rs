@@ -36,6 +36,17 @@ impl Transcript {
 
     /// Ajoute du texte (peut contenir des `\n`) a la fin du transcript.
     pub fn push(&mut self, text: &str) {
+        // Un caractere de controle qui passe (retour chariot d'un outil, cloche,
+        // sequence ANSI en clair) ecrit un symbole invisible dans une cellule :
+        // le cadre part en morceaux et la largeur des lignes devient fausse.
+        // `\r` est jete, pas converti : c'est ce qui produit les lignes
+        // dupliquees quand un outil redessine sa barre de progression.
+        let clean: String = text
+            .chars()
+            .map(|c| if c == '\t' { ' ' } else { c })
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        let text = clean.as_str();
         let mut start = 0usize;
         for (i, c) in text.char_indices() {
             if c == '\n' {
@@ -178,6 +189,17 @@ mod tests {
         assert_eq!(t.slice((0, 9), (0, 6)), "beta");
         // un point de vue hors du texte se rabat sur la fin de ligne
         assert_eq!(t.slice((0, 11), (1, 999)), "gamma\nseconde ligne ici");
+    }
+
+    #[test]
+    fn les_caracteres_de_controle_ne_cassent_pas_la_grille() {
+        let mut t = Transcript::new(80);
+        t.push("progres 10%\rprogres 90%\u{7}\n\tfin\u{1b}[31m rouge");
+        assert_eq!(
+            t.lines(),
+            ["progres 10%progres 90%", "fin[31m rouge"],
+            "retour chariot, cloche et ESC jetes ; tabulation posee en colonne"
+        );
     }
 
     #[test]
