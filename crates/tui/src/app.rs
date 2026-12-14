@@ -43,6 +43,7 @@ pub struct App {
     history_pos: Option<usize>,
     /// Lignes remontees depuis le bas.
     pub scroll: usize,
+    pub anchor: Option<usize>,
     /// Hauteur du transcript, mise a jour a chaque rendu (le modele en a besoin
     /// pour traduire une ligne d'ecran en ligne de transcript).
     pub viewport: usize,
@@ -75,6 +76,7 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             scroll: 0,
+            anchor: None,
             viewport,
             busy: false,
             notice: None,
@@ -145,6 +147,9 @@ impl App {
 
     /// Index de la premiere ligne du transcript visible.
     pub fn view_start(&self) -> usize {
+        if let Some(raw) = self.anchor {
+            return self.transcript.screen_line(raw);
+        }
         let end = self
             .transcript
             .len()
@@ -154,6 +159,11 @@ impl App {
 
     pub fn set_width(&mut self, width: usize) {
         self.transcript.set_width(width);
+        if let Some(raw) = self.anchor {
+            self.scroll = self
+                .max_scroll()
+                .saturating_sub(self.transcript.screen_line(raw));
+        }
     }
 
     pub fn push_line(&mut self, text: &str) {
@@ -162,6 +172,7 @@ impl App {
 
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
+        self.anchor = None;
         self.scroll = 0;
         self.selection = None;
         self.history.clear();
@@ -408,10 +419,12 @@ impl App {
                 Action::None
             }
             KeyCode::PageUp => {
+                self.anchor = None;
                 self.scroll = (self.scroll + rows.max(1)).min(self.max_scroll());
                 Action::None
             }
             KeyCode::PageDown => {
+                self.anchor = None;
                 self.scroll = self.scroll.saturating_sub(rows.max(1));
                 Action::None
             }
@@ -450,10 +463,12 @@ impl App {
         let in_transcript = row < self.viewport;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                self.anchor = None;
                 self.scroll = (self.scroll + 3).min(self.max_scroll());
                 Action::None
             }
             MouseEventKind::ScrollDown => {
+                self.anchor = None;
                 self.scroll = self.scroll.saturating_sub(3);
                 Action::None
             }

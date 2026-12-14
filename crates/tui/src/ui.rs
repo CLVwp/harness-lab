@@ -57,13 +57,186 @@ fn inset(mut area: Rect, x: u16, y: u16) -> Rect {
     area
 }
 
+fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
+    paint(frame, rail, PANEL);
+    let side = inset(rail, 1, 1);
+    let height = side.height;
+    let tabs = state.project_tabs();
+    let tools = height - 10;
+    frame.render_widget(Line::styled(" OUTILS", muted()), row(side, tools));
+    frame.render_widget(
+        Line::styled(" CONFIGURATION", muted()),
+        row(side, height - 3),
+    );
+    let mut link = |y: u16, label: String, hint: &str, cmd: &str, style: Style| {
+        let r = row(side, y);
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(7)]).areas(r);
+        frame.render_widget(
+            Paragraph::new(clip(label, left.width as usize)).style(style),
+            left,
+        );
+        frame.render_widget(Line::styled(format!("{hint:>6}"), muted()), right);
+        state.hits.push((r, cmd.into()));
+    };
+    link(
+        0,
+        format!(" ◈ {project}"),
+        "F4 ▾",
+        "/project",
+        accent().add_modifier(Modifier::BOLD),
+    );
+    link(
+        1,
+        " + Nouvelle session".into(),
+        "Ctrl N",
+        "/new",
+        Style::default().fg(INK),
+    );
+    let count = tabs
+        .iter()
+        .filter(|&&i| state.tabs[i].parent.is_none())
+        .count();
+    link(
+        2,
+        format!(" SESSIONS · {count}"),
+        "F3 ›",
+        "/sessions",
+        muted(),
+    );
+
+    // Les réglages restent ancrés en bas. La hauteur supplémentaire revient
+    // à l'arbre de la session, y compris sur un terminal très haut.
+    for (y, n) in [
+        (tools + 1, 4),
+        (tools + 2, 10),
+        (tools + 3, 5),
+        (tools + 4, 6),
+        (tools + 5, 7),
+        (height - 2, 9),
+        (height - 1, 8),
+    ] {
+        let style = if state.menu.as_ref().is_some_and(|m| m.page == n) {
+            accent().bg(SELECTED)
+        } else {
+            Style::default().fg(INK)
+        };
+        link(
+            y,
+            format!("  {}", PAGES[n]),
+            &format!("F{}", n + 1),
+            crate::studio::PAGE_COMMANDS[n],
+            style,
+        );
+    }
+
+    let active = &state.tabs[state.active];
+    let parent = active.parent.unwrap_or(state.active);
+    let capacity = usize::from(tools - 3);
+    state.tree = Rect::new(side.x, side.y + 3, side.width, tools - 3);
+    let mut rows = Vec::new();
+    let mut focus = 0;
+    for i in tabs {
+        let t = &state.tabs[i];
+        if t.parent.is_some_and(|p| p != parent) {
+            continue;
+        }
+        let selected = i == state.active;
+        if selected {
+            focus = rows.len();
+        }
+        let mark = if t.app.pending.is_some() {
+            '?'
+        } else if t.app.busy {
+            t.app.spinner()
+        } else if t.failed {
+            '!'
+        } else if selected {
+            '▎'
+        } else {
+            '·'
+        };
+        let style = if selected {
+            accent().bg(SELECTED).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(INK)
+        };
+        let indent = if t.parent.is_some() { "  " } else { "" };
+        rows.push((
+            format!(" {indent}{mark} {}", t.title),
+            format!("/tabs {}", i + 1),
+            style,
+        ));
+        if i == parent {
+            let children = state
+                .tabs
+                .iter()
+                .filter(|child| child.parent == Some(i))
+                .count();
+            if children > 0 {
+                rows.push((
+                    format!("   ├ Sous-agents · {children}  F12"),
+                    "/subagent".into(),
+                    muted(),
+                ));
+            }
+        }
+        if selected && !t.timeline.is_empty() {
+            rows.push((
+                format!("   ├ Étapes · {}  Alt ↑↓", t.timeline.len()),
+                "/steps".into(),
+                muted(),
+            ));
+            let pos = t
+                .timeline
+                .iter()
+                .position(|s| Some(s.raw) == active.app.anchor)
+                .unwrap_or(t.timeline.len() - 1);
+            let limit = capacity.saturating_sub(3).min(4);
+            let first = (pos + 1).saturating_sub(limit);
+            for (n, step) in t.timeline.iter().enumerate().skip(first).take(limit) {
+                let style = if Some(step.raw) == active.app.anchor || step.mark == '▶' {
+                    accent()
+                } else {
+                    muted()
+                };
+                rows.push((
+                    format!("     {} {}", step.mark, step.label),
+                    format!("/steps {}", n + 1),
+                    style,
+                ));
+            }
+        }
+    }
+    for (name, id) in &state.recent {
+        if !state
+            .tabs
+            .iter()
+            .any(|t| t.cfg.cwd == active.cfg.cwd && t.cfg.session.as_ref() == Some(id))
+        {
+            rows.push((format!(" ◷ {name}"), format!("/resume {id}"), muted()));
+        }
+    }
+    state.tree_max = rows.len().saturating_sub(capacity);
+    let first = state
+        .tree_offset
+        .unwrap_or_else(|| focus.saturating_sub(1))
+        .min(state.tree_max);
+    state.tree_offset = Some(first);
+    for (y, (text, cmd, style)) in rows.into_iter().skip(first).take(capacity).enumerate() {
+        let r = row(side, 3 + y as u16);
+        frame.render_widget(Paragraph::new(clip(text, r.width as usize)).style(style), r);
+        state.hits.push((r, cmd));
+    }
+}
+
 pub fn studio(frame: &mut Frame, state: &mut Studio) {
     let area = frame.area();
     state.hits.clear();
     paint(frame, area, BG);
-    let wide = area.width >= 92 && area.height >= 20;
+    let wide = state.sidebar.unwrap_or(area.width >= 92) && area.width >= 64 && area.height >= 20;
     let compact = area.height < 10 || area.width < 36;
-    let nav = if wide { 26 } else { 0 };
+    let nav = if wide { 29 } else { 0 };
     let [header, body] = Layout::vertical([
         Constraint::Length(if compact { 0 } else { 1 }),
         Constraint::Min(0),
@@ -81,7 +254,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         .map_or_else(
             || {
                 root.file_name()
-                    .unwrap_or_default()
+                    .unwrap_or(root.as_os_str())
                     .to_string_lossy()
                     .to_string()
             },
@@ -89,13 +262,25 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         );
     if !compact {
         paint(frame, header, FIELD);
-        let [brand, title, mode, menu] = Layout::horizontal([
-            Constraint::Length(if area.width >= 56 { 14 } else { 0 }),
+        let [toggle, brand, title, mode, menu] = Layout::horizontal([
+            Constraint::Length(if area.width >= 64 && area.height >= 20 {
+                5
+            } else {
+                0
+            }),
+            Constraint::Length(if area.width >= 56 { 13 } else { 0 }),
             Constraint::Min(0),
             Constraint::Length(if area.width >= 72 { 23 } else { 12 }),
             Constraint::Length(14),
         ])
         .areas(header);
+        if toggle.width > 0 {
+            frame.render_widget(
+                Line::styled(if wide { "  ◀  " } else { "  ▶  " }, accent().bg(SELECTED)),
+                toggle,
+            );
+            state.hits.push((toggle, "/sidebar".into()));
+        }
         frame.render_widget(
             Line::styled("  ◈  harness", accent().add_modifier(Modifier::BOLD)),
             brand,
@@ -126,68 +311,9 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         state.hits.push((brand, "/project".into()));
     }
     if wide {
-        paint(frame, rail, PANEL);
-        let side = inset(rail, 1, 1);
-        frame.render_widget(Line::styled("  ESPACE DE TRAVAIL", muted()), row(side, 0));
-        for (y, n) in [3, 2, 11, 4, 10, 5, 6, 7, 9, 8, 0].into_iter().enumerate() {
-            let r = row(side, y as u16 + 2);
-            let selected = state.menu.as_ref().is_some_and(|m| m.page == n);
-            let style = if selected {
-                accent().bg(SELECTED)
-            } else {
-                Style::default().fg(INK)
-            };
-            frame.render_widget(
-                Line::from(vec![
-                    Span::styled(format!("  {:<15}", PAGES[n]), style),
-                    Span::styled(format!(" F{}", n + 1), muted()),
-                ]),
-                r,
-            );
-            state.hits.push((r, crate::studio::PAGE_COMMANDS[n].into()));
-        }
-        frame.render_widget(
-            Line::styled(format!("  ONGLETS   {}", state.tabs.len()), muted()),
-            row(side, 13),
-        );
-        let space = side.height.saturating_sub(15) as usize;
-        let first = (state.active + 1).saturating_sub(space);
-        for (pos, (idx, t)) in state
-            .tabs
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(space)
-            .enumerate()
-        {
-            let r = row(side, 14 + pos as u16);
-            let focused = idx == state.active;
-            let style = if focused {
-                accent().bg(SELECTED).add_modifier(Modifier::BOLD)
-            } else {
-                muted()
-            };
-            let mark = if t.app.pending.is_some() {
-                '?'
-            } else if t.app.busy {
-                t.app.spinner()
-            } else if t.failed {
-                '!'
-            } else if focused {
-                '▎'
-            } else {
-                '·'
-            };
-            frame.render_widget(
-                Paragraph::new(clip(format!(" {mark} {}", t.title), side.width as usize))
-                    .style(style),
-                r,
-            );
-            state.hits.push((r, format!("/tabs {}", idx + 1)));
-        }
-        let add = row(side, side.height - 1);
-        frame.render_widget(Line::styled("  +  Session     Ctrl N", accent()), add);
-        state.hits.push((add, "/new".into()));
+        sidebar(frame, state, rail, &project);
+    } else {
+        state.tree = Rect::default();
     }
     let chat = if compact { main } else { inset(main, 2, 0) };
     state.chat = chat;

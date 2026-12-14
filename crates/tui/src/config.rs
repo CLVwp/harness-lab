@@ -51,6 +51,16 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 impl AppConfig {
+    // Deux racines peuvent partager HARNESS_SESSION_DIR. Le nom du journal
+    // seul ne suffit donc pas pour autoriser une reprise.
+    pub fn owns_session(&self, cwd: &str) -> bool {
+        let path = std::path::Path::new(cwd);
+        path == self.cwd
+            || path.canonicalize().is_ok_and(|root| {
+                root == self.cwd || self.cwd.canonicalize().is_ok_and(|cwd| cwd == root)
+            })
+    }
+
     pub fn validate_budget(&self) -> Result<(), String> {
         if self.context_budget.saturating_sub(self.reserve_output) < 1000 {
             return Err("budget insuffisant : prevoir la reserve de sortie + 1000 tokens".into());

@@ -173,6 +173,16 @@ impl Transcript {
         self.wrapped.len()
     }
 
+    // Les repères de workflow restent valides après un repli ou un changement
+    // de largeur : seule leur projection à l'écran change.
+    pub fn next_raw_line(&self) -> usize {
+        self.raw.len()
+    }
+
+    pub fn screen_line(&self, raw: usize) -> usize {
+        self.starts.get(raw).copied().unwrap_or(self.wrapped.len())
+    }
+
     /// Texte entre deux points de la VUE (ligne recoupee + colonne), inclusifs.
     pub fn slice(&self, from: (usize, usize), to: (usize, usize)) -> String {
         let (a, b) = if from <= to { (from, to) } else { (to, from) };

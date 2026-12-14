@@ -444,10 +444,11 @@ fn open_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionS
     let _ = std::fs::create_dir_all(&cfg.session_dir);
     if let Some(id) = &cfg.session {
         match SessionStore::open(&cfg.session_dir, id) {
-            Ok(store) => {
+            Ok(store) if cfg.owns_session(&store.meta.cwd) => {
                 notify(format!("session reprise : {}", store.meta.id));
                 return Some(Arc::new(store));
             }
+            Ok(_) => notify("Session d'un autre projet · nouvelle session".into()),
             Err(error) => notify(format!(
                 "session {id} illisible ({error}), nouvelle session"
             )),

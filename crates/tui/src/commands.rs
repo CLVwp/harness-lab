@@ -66,12 +66,14 @@ pub fn dispatch(
 /// La table des commandes. Une seule, pour deux lecteurs : `/help` la liste, la
 /// palette `/` la complete. Deux tables divergeraient au premier ajout — et
 /// c'est exactement comme ca qu'une commande devient invisible.
-pub const COMMANDS: [(&str, &str); 26] = [
+pub const COMMANDS: [(&str, &str); 28] = [
+    ("/sidebar", "plier ou déplier la colonne · Ctrl+B"),
+    ("/steps", "étapes de la session · Alt+↑/↓"),
     ("/help", "liste les commandes disponibles"),
     ("/new", "nouvel onglet de session"),
     ("/tabs", "sessions ouvertes · Alt + flèches"),
     ("/close", "fermer l'onglet actif"),
-    ("/project [add|open|rm]", "espaces de travail"),
+    ("/project [add|open|cd|rm]", "changer de dossier · F4"),
     (
         "/artifact [set|save|show|use|rm]",
         "texte local ou global:nom",
@@ -113,7 +115,7 @@ fn help() -> String {
         let _ = writeln!(out, "  {name:<12} {description}");
     }
     out.push_str("\nCtrl+K : explorer · Ctrl+N : session · Alt+←/→ : changer · Ctrl+W : supprimer un mot\n\
-        /project add nom [dossier] · /project open nom\n\
+        /project cd dossier · /project add nom [dossier] · /project open nom\n\
         /artifact set global:style texte · /artifact save note · /artifact use note question\n\
         /workflow set revue Analyse |> Résume · /workflow run revue\n\
         /hook set mémoire done save dernier · /emit livraison\n\
@@ -250,7 +252,8 @@ pub fn session_id(cfg: &AppConfig, arg: &str) -> Result<String, String> {
     if arg.is_empty() {
         return Err("/resume <id ou préfixe> · /sessions pour les identifiants".into());
     }
-    let sessions = SessionStore::list(&cfg.session_dir);
+    let mut sessions = SessionStore::list(&cfg.session_dir);
+    sessions.retain(|m| cfg.owns_session(&m.cwd));
     if sessions.iter().any(|m| m.id == arg) {
         return Ok(arg.into());
     }

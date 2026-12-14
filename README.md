@@ -71,17 +71,24 @@ artefacts enregistrés explicitement restent disponibles.
 ## Studio
 
 Lancer `cargo run -- --provider mock` pour explorer l'interface sans modèle.
-La barre latérale est cliquable et se masque en dessous de 92 colonnes ou de
-20 lignes. **Ctrl+K** ouvre le menu même sur un petit écran. Taper pour filtrer,
+Le dossier de lancement (ou `--cwd`) est la racine du projet. **F4 → Parcourir
+les dossiers → Ouvrir ici** change de racine. Les sessions ouvertes, les
+conversations récentes (`◷`) et les outils affichés se rapportent au projet
+actif. Les autres projets continuent en arrière-plan et restent accessibles
+par F4. La molette fait défiler la liste des sessions.
+
+**Ctrl+B** ou le chevron en haut à gauche replie et déplie la colonne.
+Elle apparaît par défaut à partir de 92 colonnes et peut être ouverte dès
+64 colonnes sur 20 lignes. **Ctrl+K** ouvre le menu même sur un petit écran. Taper pour filtrer,
 utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ouvrir et
 Échap pour revenir. La souris fonctionne aussi dans les listes et les palettes.
 
 | Accès | Fonction |
 |---|---|
 | F1 ou `/menu` | Commandes, dont permissions, contexte, compaction et outils |
-| F2 ou `/tabs` | Onglets ouverts, jusqu'à 32 moteurs indépendants, bots inclus |
-| F3 ou `/sessions` | Conversations sauvegardées ; `/resume <préfixe>` accepte un préfixe unique |
-| F4 ou `/project` | Dossiers enregistrés |
+| F2 ou `/tabs` | Onglets du projet ; limite de 32 moteurs pour tout le studio, bots inclus |
+| F3 ou `/sessions` | Conversations du projet ; `/resume <préfixe>` accepte un préfixe unique |
+| F4 ou `/project` | Dossiers ouverts, favoris et navigateur de dossiers |
 | F5 ou `/artifact` | Textes du projet et textes globaux |
 | F6 ou `/workflow` | Enchaînements de prompts |
 | F7 ou `/hook` | Réactions aux événements |
@@ -90,6 +97,7 @@ utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ou
 | F10 ou `/providers` | Choisir le fournisseur et ouvrir une session |
 | F11 ou `/skill` | Créer, modifier ou lancer des instructions réutilisables |
 | F12 ou `/subagent` | Déléguer une mission et naviguer entre parent et enfants |
+| Alt+↑/↓ ou `/steps` | Parcourir les étapes exécutées dans l'onglet, sans les relancer |
 
 **Maj+Tab** change les permissions de l'onglet au repos. Le mode apparaît
 dans l'en-tête : `read-only` (lecture), `default` (écritures et shell sur
@@ -99,7 +107,7 @@ Les autres réglages ouvrent un nouvel onglet : `/settings steps 12`,
 `/settings budget 24000`, `/settings output 10000` (caractères par outil).
 Ils s'appliquent à cette session et à celles créées depuis celle-ci.
 
-**Ctrl+N** crée une session ; **Alt+←/→** change d'onglet ; **Alt+W** ferme
+**Ctrl+N** crée une session ; **Alt+←/→** change d'onglet dans le projet ; **Alt+W** ferme
 l'onglet courant quand son moteur est au repos. Les autres sessions
 continuent pendant la navigation. Chaque onglet conserve sa saisie, sa sélection
 et ses approbations. `?` signale une approbation en attente. Ctrl+C interrompt
@@ -113,6 +121,8 @@ Entrée. Les noms utilisent lettres, chiffres, point, tiret ou `_`, sans espace.
 
 ```text
 /project add labo
+/project cd ../mon dossier
+/project open labo
 /project add docs ../mon dossier
 /project open docs
 /artifact set global:style Réponds en français, avec des exemples courts.
@@ -122,7 +132,8 @@ Entrée. Les noms utilisent lettres, chiffres, point, tiret ou `_`, sans espace.
 /artifact show plan
 ```
 
-Sans chemin, `add` enregistre le dossier courant. `open` rejoint l'onglet du
+Sans chemin, `add` enregistre le dossier courant. `cd` accepte un chemin absolu
+ou relatif au projet, sans créer de favori. `open` rejoint le dernier onglet principal du
 projet ou en ouvre un avec son propre `AGENTS.md`, sa complétion `@` et ses
 sessions `.harness/sessions`. `/project rm docs` retire seulement le raccourci.
 Le dossier canonique identifie le projet, même avec plusieurs alias.
@@ -159,6 +170,11 @@ la progression et permet de rejoindre un enfant ou son parent. Les enfants
 ne délèguent pas et ne déclenchent pas les automatismes du projet.
 
 ### Workflows, hooks et bots
+
+La colonne affiche les sous-agents de la session active et les étapes de ses
+workflows (`▶` en cours, `✓` terminée, `×` interrompue). Cliquez sur une étape
+pour retrouver son passage dans la conversation. `/steps 0` revient au direct.
+Ces repères restent disponibles jusqu'à `/clear` ou la fermeture de l'onglet.
 
 ```text
 /workflow set revue Lis {{input}} selon ces règles : {{artifact:global:style}} |> Résume les problèmes par priorité.

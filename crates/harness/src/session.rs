@@ -368,6 +368,28 @@ impl SessionStore {
         out
     }
 
+    // La colonne n'a besoin que du titre, pas du contenu complet des outils.
+    pub fn first_user(dir: &Path, id: &str) -> Option<String> {
+        let file = std::fs::File::open(dir.join(format!("{id}.jsonl"))).ok()?;
+        for line in BufReader::new(file).lines() {
+            if let Ok(Record::Message {
+                m: Message::User { content },
+            }) = serde_json::from_str(&line.ok()?)
+            {
+                return Some(
+                    content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(60)
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
     pub fn inspect(dir: &Path) -> Vec<SessionInfo> {
         let mut out: Vec<SessionInfo> = Vec::new();
         for meta in Self::list(dir) {
@@ -462,6 +484,7 @@ mod tests {
     fn une_session_se_reecrit_et_se_relit() {
         let dir = Dir::new("base");
         let store = SessionStore::create(&dir.0, ".", "mock", "m").expect("create");
+        assert_eq!(SessionStore::first_user(&dir.0, &store.meta.id), None);
         store
             .append_message(Message::user("bonjour le monde"))
             .expect("append");
@@ -482,6 +505,10 @@ mod tests {
         store.flush().expect("flush");
 
         let reopened = SessionStore::open(&dir.0, &store.meta.id).expect("open");
+        assert_eq!(
+            SessionStore::first_user(&dir.0, &store.meta.id).as_deref(),
+            Some("bonjour le monde")
+        );
         assert_eq!(reopened.messages().len(), 2);
         assert_eq!(reopened.usage().input_tokens, 10);
         assert_eq!(

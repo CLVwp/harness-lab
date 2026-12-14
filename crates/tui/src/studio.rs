@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PAGE_COMMANDS: [&str; 12] = [
+pub const PAGE_COMMANDS: [&str; 13] = [
     "/menu",
     "/tabs",
     "/sessions",
@@ -29,8 +29,9 @@ pub const PAGE_COMMANDS: [&str; 12] = [
     "/providers",
     "/skill",
     "/subagent",
+    "/steps",
 ];
-pub const PAGES: [&str; 12] = [
+pub const PAGES: [&str; 13] = [
     "Commandes",
     "Onglets",
     "Sessions",
@@ -43,9 +44,19 @@ pub const PAGES: [&str; 12] = [
     "Providers",
     "Skills",
     "Sous-agents",
+    "Étapes",
 ];
 
+pub struct Step {
+    pub label: String,
+    pub detail: String,
+    pub raw: usize,
+    pub mark: char,
+}
+
 pub struct Tab {
+    pub timeline: Vec<Step>,
+    last_active: bool,
     pub parent: Option<usize>,
     reply: Option<Sender<ToolResult>>,
     pub app: App,
@@ -56,6 +67,7 @@ pub struct Tab {
     approval: Option<Sender<bool>>,
     last: String,
     flow: Option<String>,
+    total: usize,
     steps: VecDeque<String>,
     pub failed: bool,
     stopped: bool,
@@ -79,6 +91,8 @@ impl Tab {
         app.set_root(cfg.cwd.clone());
         app.status = cfg.label();
         Self {
+            timeline: Vec::new(),
+            last_active: false,
             parent: None,
             reply: None,
             engine: Engine::start(cfg.clone(), delegate),
@@ -89,6 +103,7 @@ impl Tab {
             last: String::new(),
             bot: None,
             flow: None,
+            total: 0,
             steps: VecDeque::new(),
             failed: false,
             stopped: false,
@@ -105,17 +120,26 @@ impl Tab {
             self.title = short(&text, 28);
         }
         self.app.set_busy(true);
+        if self.flow.is_none() {
+            self.app.anchor = None;
+        }
         self.app.scroll = 0;
         self.engine.prompt(text);
     }
 
     fn next_step(&mut self) {
         if let Some(step) = self.steps.pop_front() {
-            self.app.push_line(&format!(
-                "\n  ◇ {} · {} restante(s)\n",
-                self.flow.as_deref().unwrap_or_default(),
-                self.steps.len()
-            ));
+            let flow = self.flow.as_deref().unwrap_or_default();
+            let total = self.total;
+            let number = total - self.steps.len();
+            self.timeline.push(Step {
+                label: format!("{flow} · {number}/{total}"),
+                detail: short(&step, 44),
+                raw: self.app.transcript.next_raw_line(),
+                mark: '▶',
+            });
+            self.app
+                .push_line(&format!("\n  ◇ {flow} · étape {number}/{total}\n"));
             self.prompt(step.replace("{{last}}", &self.last));
         }
     }
@@ -152,6 +176,11 @@ impl Menu {
 }
 
 pub struct Studio {
+    pub sidebar: Option<bool>,
+    pub tree: Rect,
+    pub tree_offset: Option<usize>,
+    pub tree_max: usize,
+    pub recent: Vec<(String, String)>,
     pub connection: Option<(AppConfig, String)>,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -232,12 +261,18 @@ impl Studio {
                 }
             };
         let mut studio = Self::from_tab(tab, file, workspace);
+        studio.load_recent();
         studio.fire(0, "open", "");
         studio
     }
 
     fn from_tab(tab: Tab, file: Option<PathBuf>, workspace: Workspace) -> Self {
         Self {
+            sidebar: None,
+            tree: Rect::default(),
+            tree_offset: None,
+            tree_max: 0,
+            recent: Vec::new(),
             tabs: vec![tab],
             connection: None,
             active: 0,
@@ -249,6 +284,55 @@ impl Studio {
             minute: now(),
             quit: false,
         }
+    }
+
+    fn load_recent(&mut self) {
+        self.recent.clear();
+        let cfg = &self.tabs[self.active].cfg;
+        if cfg.persist {
+            self.recent = SessionStore::list(&cfg.session_dir)
+                .into_iter()
+                .filter(|m| cfg.owns_session(&m.cwd))
+                .filter_map(|m| Some((SessionStore::first_user(&cfg.session_dir, &m.id)?, m.id)))
+                .take(12)
+                .collect();
+        }
+    }
+
+    fn focus(&mut self, index: usize) {
+        self.tree_offset = None;
+        let changed = self.tabs[self.active].cfg.cwd != self.tabs[index].cfg.cwd;
+        self.active = index;
+        let parent = self.tabs[index].parent.unwrap_or(index);
+        if self.tabs[parent].bot.is_none() {
+            let root = self.tabs[parent].cfg.cwd.clone();
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                if t.cfg.cwd == root {
+                    t.last_active = i == parent;
+                }
+            }
+        }
+        if changed {
+            self.load_recent();
+        }
+    }
+
+    pub fn project_tabs(&self) -> Vec<usize> {
+        let root = &self.tabs[self.active].cfg.cwd;
+        let mut tabs = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.cfg.cwd == *root && t.parent.is_none() {
+                tabs.push(i);
+                tabs.extend(
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, child)| child.parent == Some(i))
+                        .map(|(n, _)| n),
+                );
+            }
+        }
+        tabs
     }
 
     fn menu(&mut self, page: usize) {
@@ -277,18 +361,18 @@ impl Studio {
             }
             1 => {
                 add("+ Nouvelle session", "Ctrl+N", "/new".into());
-                for (i, t) in self.tabs.iter().enumerate() {
-                    add(
-                        &t.title,
-                        &t.cfg.cwd.display().to_string(),
-                        format!("/tabs {}", i + 1),
-                    );
+                for i in self.project_tabs() {
+                    let t = &self.tabs[i];
+                    add(&t.title, &t.cfg.label(), format!("/tabs {}", i + 1));
                 }
             }
             2 => {
                 add("+ Nouvelle session", "Ctrl+N", "/new".into());
                 if tab.cfg.persist {
                     for session in SessionStore::inspect(&tab.cfg.session_dir) {
+                        if !tab.cfg.owns_session(&session.meta.cwd) || session.messages == 0 {
+                            continue;
+                        }
                         add(
                             session.first_user.as_deref().unwrap_or("Sans titre"),
                             &format!("{} · {} msg", session.meta.id, session.messages),
@@ -299,13 +383,46 @@ impl Studio {
             }
             3 => {
                 add(
+                    "Parcourir les dossiers",
+                    "Choisir une nouvelle racine",
+                    "/project browse .".into(),
+                );
+                add(
+                    "+ Ouvrir un dossier",
+                    "chemin absolu ou relatif au projet",
+                    "/project cd ".into(),
+                );
+                add(
                     "+ Enregistrer un projet",
                     "nom [dossier] · dossier courant par défaut",
                     "/project add ".into(),
                 );
+                let mut seen = BTreeSet::new();
+                for (i, t) in self.tabs.iter().enumerate() {
+                    let path = &t.cfg.cwd;
+                    if self.workspace.projects.values().any(|p| p == path) || !seen.insert(path) {
+                        continue;
+                    }
+                    let index = self
+                        .tabs
+                        .iter()
+                        .position(|other| other.cfg.cwd == *path && other.last_active)
+                        .unwrap_or(i);
+                    add(
+                        &format!(
+                            "{} {}",
+                            if path == root { "●" } else { "○" },
+                            path.file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                        ),
+                        &path.display().to_string(),
+                        format!("/tabs {}", index + 1),
+                    );
+                }
                 for (key, path) in &self.workspace.projects {
                     add(
-                        key,
+                        &format!("{} {key}", if path == root { "●" } else { "○" }),
                         &path.display().to_string(),
                         format!("/project open {key}"),
                     );
@@ -337,6 +454,13 @@ impl Studio {
                 }
             }
             5 => {
+                if !tab.timeline.is_empty() {
+                    add(
+                        "Étapes de la session",
+                        "Alt+↑/↓ · parcourir",
+                        "/steps".into(),
+                    );
+                }
                 add(
                     "+ Nouveau workflow",
                     "nom étape 1 |> étape 2",
@@ -496,6 +620,20 @@ impl Studio {
                     }
                 }
             }
+            12 => {
+                add(
+                    "↓ Suivre la conversation",
+                    "Retour en bas",
+                    "/steps 0".into(),
+                );
+                for (i, step) in tab.timeline.iter().enumerate() {
+                    add(
+                        &format!("{} {}", step.mark, step.label),
+                        &step.detail,
+                        format!("/steps {}", i + 1),
+                    );
+                }
+            }
             _ => unreachable!("rubrique inconnue"),
         }
         self.menu = Some(Menu {
@@ -504,6 +642,47 @@ impl Studio {
             query: String::new(),
             selected: 0,
         });
+    }
+
+    // Parcourir un chemin ne doit créer ni moteur ni journal de session.
+    fn browse(&mut self, path: PathBuf) -> Result<(), String> {
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let mut dirs = std::fs::read_dir(&path)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect::<Vec<_>>();
+        dirs.sort();
+        let mut entries = vec![Entry {
+            label: "✓ Ouvrir ici".into(),
+            detail: path.display().to_string(),
+            command: format!("/project cd {}", path.display()),
+        }];
+        if let Some(parent) = path.parent() {
+            entries.push(Entry {
+                label: "↑ Dossier parent".into(),
+                detail: parent.display().to_string(),
+                command: format!("/project browse {}", parent.display()),
+            });
+        }
+        for dir in dirs {
+            entries.push(Entry {
+                label: format!(
+                    "› {}",
+                    dir.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                detail: String::new(),
+                command: format!("/project browse {}", dir.display()),
+            });
+        }
+        self.menu = Some(Menu {
+            page: 3,
+            query: String::new(),
+            selected: 0,
+            entries,
+        });
+        Ok(())
     }
 
     fn choose(&mut self) {
@@ -545,6 +724,9 @@ impl Studio {
         };
         let (cmd, args) = split(&entry.command);
         let (op, rest) = split(args);
+        if menu.page == 3 && (cmd != "/project" || op != "open") {
+            return;
+        }
         let (key, _) = split(rest);
         if key.is_empty() || !matches!(menu.page, 3..=7 | 10) || entry.label.starts_with('+') {
             return;
@@ -602,7 +784,7 @@ impl Studio {
                 tab.cfg.session_dir == cfg.session_dir && tab.cfg.session.as_ref() == Some(id)
             })
         {
-            self.active = i;
+            self.focus(i);
             return Ok(());
         }
         if self.tabs.len() >= 32 {
@@ -610,7 +792,7 @@ impl Studio {
         }
         cfg.session = id;
         self.tabs.push(Tab::new(cfg));
-        self.active = self.tabs.len() - 1;
+        self.focus(self.tabs.len() - 1);
         self.fire(self.active, "open", "");
         Ok(())
     }
@@ -643,6 +825,23 @@ impl Studio {
             return Ok(());
         }
         match cmd {
+            "/sidebar" => {
+                self.sidebar = Some(self.tree.is_empty());
+                tab.app.selection = None;
+            }
+            "/steps" => {
+                self.tree_offset = None;
+                let n = args
+                    .parse::<usize>()
+                    .map_err(|_| "Numéro d'étape attendu")?;
+                tab.app.anchor = if n == 0 {
+                    None
+                } else {
+                    Some(tab.timeline.get(n - 1).ok_or("Étape introuvable")?.raw)
+                };
+                tab.app.selection = None;
+                tab.app.scroll = 0;
+            }
             "/exit" | "/quit" => self.quit = true,
             "/new" => {
                 let cfg = tab.cfg.clone();
@@ -658,7 +857,7 @@ impl Studio {
                 if self.tabs.iter().any(|t| t.parent == Some(i)) {
                     return Err("Fermer d'abord les sous-agents · F12".into());
                 }
-                self.tabs.remove(i);
+                let old = self.tabs.remove(i);
                 for t in &mut self.tabs {
                     if let Some(parent) = &mut t.parent
                         && *parent > i
@@ -666,7 +865,16 @@ impl Studio {
                         *parent -= 1;
                     }
                 }
-                self.active = i.min(self.tabs.len() - 1);
+                self.active = old
+                    .parent
+                    .or_else(|| {
+                        self.tabs
+                            .iter()
+                            .position(|t| t.cfg.cwd == old.cfg.cwd && t.parent.is_none())
+                    })
+                    .unwrap_or(i.min(self.tabs.len() - 1));
+                self.focus(self.active);
+                self.load_recent();
             }
             "/tabs" if !args.is_empty() => {
                 let n = args
@@ -674,32 +882,48 @@ impl Studio {
                     .ok()
                     .filter(|n| (1..=self.tabs.len()).contains(n))
                     .ok_or("Onglet introuvable")?;
-                self.active = n - 1;
+                self.focus(n - 1);
             }
             "/resume" => {
                 let cfg = tab.cfg.clone();
                 let id = crate::commands::session_id(&cfg, args)?;
                 return self.open(cfg, Some(id));
             }
-            "/project" if op == "open" => {
+            "/project" if op == "browse" => {
+                let path = root.join(rest);
+                return self.browse(path);
+            }
+            "/project" if matches!(op, "open" | "cd") => {
                 let mut cfg = tab.cfg.clone();
-                let path = self
-                    .workspace
-                    .projects
-                    .get(rest)
-                    .ok_or("Projet introuvable")?;
+                let path = if op == "cd" {
+                    if rest.is_empty() {
+                        return Err("/project cd dossier".into());
+                    }
+                    root.join(rest).canonicalize().map_err(|e| e.to_string())?
+                } else {
+                    self.workspace
+                        .projects
+                        .get(rest)
+                        .ok_or("Projet introuvable")?
+                        .clone()
+                };
                 if !path.is_dir() {
                     return Err("Dossier du projet absent".into());
                 }
                 if let Some(index) = self
                     .tabs
                     .iter()
-                    .position(|t| t.cfg.cwd == *path && t.bot.is_none() && t.parent.is_none())
+                    .enumerate()
+                    .filter(|(_, t)| t.cfg.cwd == path && t.bot.is_none() && t.parent.is_none())
+                    .max_by_key(|(_, t)| t.last_active)
+                    .map(|(idx, _)| idx)
                 {
-                    self.active = index;
+                    self.focus(index);
                 } else {
-                    cfg.cwd.clone_from(path);
-                    cfg.session_dir = path.join(".harness/sessions");
+                    cfg.session_dir = std::env::var_os("HARNESS_SESSION_DIR")
+                        .filter(|p| !p.is_empty())
+                        .map_or_else(|| path.join(".harness/sessions"), PathBuf::from);
+                    cfg.cwd = path;
                     return self.open(cfg, None);
                 }
             }
@@ -851,9 +1075,13 @@ impl Studio {
     }
 
     fn refresh_family(&mut self) {
-        if self.menu.as_ref().is_some_and(|m| m.page == 11) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|m| matches!(m.page, 11 | 12))
+        {
             let old = self.menu.take().unwrap();
-            self.menu(11);
+            self.menu(old.page);
             let menu = self.menu.as_mut().unwrap();
             menu.query = old.query;
             menu.selected = old.selected.min(menu.filtered().count().saturating_sub(1));
@@ -927,6 +1155,8 @@ impl Studio {
                 }
             }
         }
+        tab.total = prompts.len();
+        tab.app.anchor = None;
         tab.flow = Some(name.into());
         tab.steps = prompts;
         tab.next_step();
@@ -1098,6 +1328,7 @@ impl Studio {
                         tab.app.push_line(&line);
                     }
                     Out::Clear => {
+                        tab.timeline.clear();
                         tab.app.clear_conversation();
                         tab.last.clear();
                         if tab.bot.is_none() && tab.parent.is_none() {
@@ -1119,6 +1350,15 @@ impl Studio {
                     }
                     Out::Tool(name, preview) => self.fire(i, &format!("tool:{name}"), &preview),
                     Out::Finished(reason, answer) => {
+                        if tab.flow.is_some()
+                            && let Some(step) = tab.timeline.last_mut()
+                        {
+                            step.mark = if reason == StopReason::Completed {
+                                '✓'
+                            } else {
+                                '×'
+                            };
+                        }
                         tab.failed = reason != StopReason::Completed;
                         tab.last.clone_from(&answer);
                         if reason == StopReason::Completed && !tab.steps.is_empty() {
@@ -1138,8 +1378,16 @@ impl Studio {
                                 self.fire(i, "error", reason.as_str());
                             }
                         }
+                        if i == self.active && self.menu.as_ref().is_some_and(|m| m.page == 12) {
+                            self.refresh_family();
+                        }
                     }
                     Out::Exit => {
+                        if tab.flow.take().is_some()
+                            && let Some(step) = tab.timeline.last_mut()
+                        {
+                            step.mark = '×';
+                        }
                         tab.stopped = true;
                         tab.cron = None;
                         tab.approval = None;
@@ -1185,6 +1433,29 @@ impl Studio {
         }
         match key.code {
             Char('q') if ctrl => self.quit = true,
+            Char('b') if ctrl => self.submit("/sidebar"),
+            Up | Down if alt => {
+                self.menu = None;
+                let tab = &self.tabs[self.active];
+                let current = tab
+                    .timeline
+                    .iter()
+                    .position(|s| Some(s.raw) == tab.app.anchor)
+                    .unwrap_or(tab.timeline.len());
+                let next = if key.code == Up {
+                    current.saturating_sub(1)
+                } else {
+                    current + 1
+                };
+                self.submit(&format!(
+                    "/steps {}",
+                    if next < tab.timeline.len() {
+                        next + 1
+                    } else {
+                        0
+                    }
+                ));
+            }
             Char('k') if ctrl => {
                 if self.menu.is_some() {
                     self.menu = None;
@@ -1202,8 +1473,10 @@ impl Studio {
             }
             Left | Right if alt => {
                 self.menu = None;
-                let n = self.tabs.len();
-                self.active = (self.active + if key.code == Left { n - 1 } else { 1 }) % n;
+                let tabs = self.project_tabs();
+                let n = tabs.len();
+                let pos = tabs.iter().position(|idx| *idx == self.active).unwrap();
+                self.focus(tabs[(pos + if key.code == Left { n - 1 } else { 1 }) % n]);
             }
             F(n @ 1..=12) => self.menu(usize::from(n - 1)),
             BackTab | Tab
@@ -1299,6 +1572,21 @@ impl Studio {
             return;
         }
         let point = (mouse.column, mouse.row).into();
+        if self.menu.is_none()
+            && self.tree.contains(point)
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            let offset = self.tree_offset.unwrap_or_default();
+            self.tree_offset = Some(if mouse.kind == MouseEventKind::ScrollUp {
+                offset.saturating_sub(1)
+            } else {
+                (offset + 1).min(self.tree_max)
+            });
+            return;
+        }
         if mouse.kind == MouseEventKind::Moved {
             if let Some(menu) = &mut self.menu
                 && let Some((_, cmd)) = self.hits.iter().find(|(r, _)| r.contains(point))
@@ -1573,6 +1861,103 @@ mod tests {
             .unwrap();
         assert!(s.dispatch("/workflow run b").is_err());
         assert!(!s.tabs[0].app.busy);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_picker_scopes_history_tabs_and_drafts() {
+        let mut s = setup("roots");
+        let root = s.tabs[0].cfg.cwd.clone();
+        let other = root.join("other project");
+        std::fs::create_dir(&other).unwrap();
+        s.dispatch("projet initial").unwrap();
+        finish(&mut s);
+        let id = s.tabs[0].cfg.session.clone().unwrap();
+        s.tabs[0].app.paste("brouillon");
+        s.dispatch("/project browse .").unwrap();
+        let menu = s.menu.as_mut().unwrap();
+        menu.query = "other project".into();
+        s.choose();
+        assert_eq!(s.tabs.len(), 1);
+        s.choose();
+        finish(&mut s);
+        assert_eq!(s.tabs[s.active].cfg.cwd, other.canonicalize().unwrap());
+        assert_eq!(s.project_tabs(), vec![1]);
+        s.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(s.active, 1);
+        s.tabs[1].cfg.session_dir = root.join("sessions");
+        s.load_recent();
+        assert!(s.recent.is_empty());
+        assert!(s.dispatch(&format!("/resume {id}")).is_err());
+        s.menu(2);
+        assert_eq!(s.menu.take().unwrap().entries.len(), 1);
+        s.dispatch("/project cd ..").unwrap();
+        assert_eq!(s.active, 0);
+        assert_eq!(s.tabs[0].app.input_string(), "brouillon");
+        assert_eq!(s.recent[0].0, "projet initial");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workflow_navigation_survives_sidebar_and_resize() {
+        let mut s = setup("navigation");
+        let root = s.tabs[0].cfg.cwd.clone();
+        s.dispatch("/workflow set test Inspecte {{input}} |> Résume {{last}}")
+            .unwrap();
+        s.dispatch(&format!("/workflow run test {}", "détail ".repeat(120)))
+            .unwrap();
+        finish(&mut s);
+        assert_eq!(
+            s.tabs[0]
+                .timeline
+                .iter()
+                .map(|step| step.mark)
+                .collect::<String>(),
+            "✓✓"
+        );
+        let draw = |s: &mut Studio, w, h| {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| crate::ui::studio(f, s)).unwrap();
+        };
+        let click = |s: &mut Studio, command: &str| {
+            let r = s.hits.iter().find(|(_, cmd)| cmd == command).unwrap().0;
+            s.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        draw(&mut s, 120, 28);
+        click(&mut s, "/steps 2");
+        let start = |s: &Studio| {
+            let a = &s.tabs[0].app;
+            a.transcript.lines()[a.view_start()].clone()
+        };
+        assert!(start(&s).contains("étape 2/2"));
+        let width = s.chat.width;
+        s.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        draw(&mut s, 120, 28);
+        assert!(s.tree.is_empty() && s.chat.width > width);
+        assert!(start(&s).contains("étape 2/2"));
+        click(&mut s, "/sidebar");
+        draw(&mut s, 80, 22);
+        assert!(!s.tree.is_empty());
+        assert!(start(&s).contains("étape 2/2"));
+        s.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert!(start(&s).contains("étape 1/2"));
+        s.dispatch("/steps 0").unwrap();
+        assert!(s.tabs[0].app.anchor.is_none());
+        s.dispatch("/subagent Lecture").unwrap();
+        finish(&mut s);
+        draw(&mut s, 120, 28);
+        click(&mut s, "/tabs 2");
+        assert_eq!(s.tabs[s.active].parent, Some(0));
+        draw(&mut s, 120, 28);
+        click(&mut s, "/tabs 1");
+        assert_eq!(s.active, 0);
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
