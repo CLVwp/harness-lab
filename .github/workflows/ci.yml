@@ -6,28 +6,26 @@ on:
   push:
     branches: [main]
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   tests:
     name: tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # Zéro dépendance : node --test exécute les .ts nativement (type stripping).
-      - run: npm test
+      # Pas de toolchain à installer : l'image ubuntu-latest en fournit une.
+      # `--locked` : le Cargo.lock est committé, une dérive de version casse ici
+      # et pas chez l'utilisateur.
+      - run: cargo test --locked
 
-  typecheck:
-    name: typecheck
+  lint:
+    name: clippy + fmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # Dernières versions à la volée (--no-save : rien n'est ajouté au repo).
-      # Forme `-p typescript tsc` et pas `npx typescript tsc` : la forme courte
-      # fait passer "tsc" comme un fichier à TS 7, d'où TS5112.
-      - run: npm install --no-save typescript @types/node --no-audit --no-fund
-      - run: npx --yes -p typescript tsc --noEmit
+      - run: cargo fmt --check
+      # -D warnings : un warning clippy est une erreur, sinon la liste s'allonge
+      # et plus personne ne la lit.
+      - run: cargo clippy --all-targets --locked -- -D warnings
