@@ -73,7 +73,18 @@ export const bashTool: Tool = {
     const rawTimeout = Number(args.timeout_ms ?? 60_000);
     const timeoutMs = Math.min(600_000, Math.max(1000, Number.isFinite(rawTimeout) ? rawTimeout : 60_000));
 
+    const started = Date.now();
     const result = await runShell(command, { cwd: ctx.cwd, timeoutMs, signal: ctx.signal });
+    // Log de session : ce qui a reellement tourne, son cout en temps et en
+    // sortie. La sortie elle-meme n'est PAS persistée (tronquée en mémoire),
+    // seul son volume est enregistré.
+    ctx.onBash?.({
+      cmd: command,
+      code: result.code,
+      ms: Date.now() - started,
+      outBytes: Buffer.byteLength(result.stdout, 'utf8') + Buffer.byteLength(result.stderr, 'utf8'),
+      timedOut: result.timedOut,
+    });
     const parts: string[] = [];
     parts.push(result.timedOut ? `timeout apres ${timeoutMs} ms` : `code de sortie: ${result.code}`);
     if (result.stdout.trim()) parts.push(`--- stdout ---\n${result.stdout.trimEnd()}`);

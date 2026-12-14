@@ -136,7 +136,7 @@ npm test                  # 108 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
-Dans le REPL : `/help`, `/tools`, `/mode`, `/context`, `/compact`, `/clear`, `/sessions`, `/io`, `/ssd`, `/exit`.
+Dans le REPL : `/help`, `/tools`, `/mode`, `/context`, `/compact`, `/clear`, `/sessions`, `/io`, `/bash`, `/ssd`, `/exit`.
 Ctrl+C interrompt une génération sans tuer le processus.
 
 Options utiles : `--mode <default|accept|auto|read-only>` (alias `--yolo`,
@@ -186,6 +186,8 @@ Le harness compte **chaque octet écrit sur disque** (`src/harness/io.ts`) :
 - la session JSONL est **bufferisée** : un seul `appendFile` par tour au lieu d'un par message.
 
 `/io` affiche le compteur (total, tour courant, no-ops, hot files, top fichiers), `/ssd` lit le wear réel du disque (`smartctl` / `nvme` / `diskutil` / `Get-PhysicalDisk`). Seuils dans `.env.example` (`HARNESS_IO_WARN_MB`, `HARNESS_MAX_WRITE_MB_PER_TURN`, ...).
+
+**Log des commandes bash** : chaque commande exécutée par l'agent est enregistrée dans la session JSONL (commande, code de sortie, durée, taille de sortie — la sortie elle-même n'est jamais persistée). `/bash` affiche l'historique (plus longues, récentes, totaux). Repris avec `--resume`, préservé par la compaction.
 
 ## Trois pièges qui font perdre des heures
 

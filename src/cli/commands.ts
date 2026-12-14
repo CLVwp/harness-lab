@@ -19,7 +19,7 @@ import { estimateConversationTokens } from '../harness/tokens.ts';
 import { loadPlatform } from '../harness/platform.ts';
 import { runShell } from '../harness/tools/bash.ts';
 import type { Tool } from '../harness/tools/types.ts';
-import { SessionStore } from '../harness/session.ts';
+import { SessionStore, type BashRecord } from '../harness/session.ts';
 
 export type CommandContext = {
   agent: Agent;
@@ -140,6 +140,35 @@ export const COMMANDS: Record<string, Handler> = {
   '/io': {
     description: 'compteur d\'écritures disque de la session (protection SSD)',
     run: (_arg, ctx) => ({ render: ctx.io ? ctx.io.summary() : 'garde-fou I/O inactif' }),
+  },
+
+  '/bash': {
+    description: 'historique des commandes bash de la session (code, durée, taille de sortie)',
+    run: (_arg, ctx) => {
+      const log = ctx.session?.bashLog ?? [];
+      if (log.length === 0) return { render: 'aucune commande bash dans cette session' };
+      const fmtBytes = (n: number): string =>
+        n >= 1048576 ? `${(n / 1048576).toFixed(1)} Mo` : n >= 1024 ? `${(n / 1024).toFixed(1)} Ko` : `${n} o`;
+      const fmtLine = (b: BashRecord): string => {
+        const status = b.timedOut ? 'TIMEOUT' : b.code === 0 ? 'ok ' : `ko(${b.code})`;
+        const cmd = b.cmd.length > 90 ? `${b.cmd.slice(0, 90)}…` : b.cmd;
+        return `  [${status}] ${(b.ms / 1000).toFixed(1).padStart(6)}s  ${fmtBytes(b.outBytes).padStart(8)}  ${cmd}`;
+      };
+      const totalOut = log.reduce((s, b) => s + b.outBytes, 0);
+      const totalMs = log.reduce((s, b) => s + b.ms, 0);
+      const top = [...log].sort((a, b) => b.ms - a.ms).slice(0, 5);
+      return {
+        render: [
+          `bash: ${log.length} commande(s), sortie cumulée ${fmtBytes(totalOut)}, durée cumulée ${(totalMs / 1000).toFixed(1)} s`,
+          '',
+          'plus longues:',
+          ...top.map(fmtLine),
+          '',
+          'récentes:',
+          ...log.slice(-10).map(fmtLine),
+        ].join('\n'),
+      };
+    },
   },
 
   '/ssd': {

@@ -174,3 +174,46 @@ test('intégration : boucle mock, write + no-op, session flushée, rapport I/O',
   assert.ok(lines.length >= 5, `session flushée (${lines.length} lignes)`);
   assert.match(io.summary(), /no-ops\s+: 1/);
 });
+
+test('log bash : une commande bash exécutée par l\'agent est loggée dans la session', async () => {
+  const cwd = await sandbox();
+  const provider = createMockProvider([
+    { kind: 'tools', calls: [{ name: 'bash', args: { command: 'echo hello' } }] },
+    { kind: 'text', text: 'done' },
+  ]);
+  const session = await SessionStore.create(await sandbox(), { cwd, provider: 'mock', model: 'mock-1' });
+  const agent = createAgent({
+    provider,
+    model: 'mock-1',
+    tools: createDefaultTools(),
+    systemPrompt: 'test',
+    cwd,
+    session,
+    policy: createPolicy('auto'),
+  });
+  for await (const _ of agent.send('dis hello')) {
+    // consomme la boucle
+  }
+  assert.equal(session.bashLog.length, 1);
+  assert.equal(session.bashLog[0].cmd, 'echo hello');
+  assert.equal(session.bashLog[0].code, 0);
+  assert.ok(session.bashLog[0].outBytes > 0);
+  assert.ok(session.bashLog[0].ms >= 0);
+  // Persisté dans le JSONL (flush du finally) et relu au open.
+  const raw = await readFile(session.file, 'utf8');
+  assert.match(raw, /"t":"bash"/);
+  const reopened = await SessionStore.open(join(session.file, '..'), session.id);
+  assert.equal(reopened.bashLog.length, 1);
+  assert.equal(reopened.bashLog[0].cmd, 'echo hello');
+});
+
+test('recordBash + rewrite : le log bash survit à une compaction', async () => {
+  const dir = await sandbox();
+  const session = await SessionStore.create(dir, { cwd: dir, provider: 'mock', model: 'm' });
+  session.recordBash({ cmd: 'npm test', code: 0, ms: 1200, outBytes: 4096, timedOut: false });
+  await session.appendMessage({ role: 'user', content: 'x' });
+  await session.rewrite([{ role: 'user', content: 'resume' }]);
+  const reopened = await SessionStore.open(dir, session.id);
+  assert.equal(reopened.bashLog.length, 1);
+  assert.equal(reopened.bashLog[0].cmd, 'npm test');
+});

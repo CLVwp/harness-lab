@@ -17,6 +17,8 @@ export type ToolContext = {
   maxOutputChars: number;
   /** Compteur d'écritures disque : les outils write/edit le consultent et l'alimentent. */
   io?: IoGuard;
+  /** Hook du log de session : l'outil bash y rapporte chaque commande executee. */
+  onBash?: (rec: { cmd: string; code: number | null; ms: number; outBytes: number; timedOut: boolean }) => void;
 };
 
 export type ToolResult = {

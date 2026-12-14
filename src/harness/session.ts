@@ -21,11 +21,27 @@ export type SessionMeta = {
   model: string;
 };
 
+/**
+ * Une commande bash exécutée par l'agent. Loggée dans la session (donc
+ * reprise avec --resume) : visibilité sur ce qui a réellement tourné,
+ * combien de temps, et combien de sortie — sans réécrire de fichier de log
+ * à côté (le buffer de session suffit, voir `flush`).
+ */
+export type BashRecord = {
+  at: string;
+  cmd: string;
+  code: number | null;
+  ms: number;
+  outBytes: number;
+  timedOut: boolean;
+};
+
 type Record0 =
   | ({ t: 'meta' } & SessionMeta)
   | { t: 'message'; m: Message }
   | { t: 'usage'; input: number; output: number }
-  | { t: 'note'; text: string };
+  | { t: 'note'; text: string }
+  | { t: 'bash'; b: BashRecord };
 
 export class SessionStore {
   readonly id: string;
@@ -34,6 +50,7 @@ export class SessionStore {
   readonly messages: Message[] = [];
   usage: Usage = { inputTokens: 0, outputTokens: 0 };
   notes: string[] = [];
+  bashLog: BashRecord[] = [];
 
   private constructor(meta: SessionMeta, file: string) {
     this.meta = meta;
@@ -84,6 +101,8 @@ export class SessionStore {
         };
       } else if (record.t === 'note') {
         store.notes.push(record.text);
+      } else if (record.t === 'bash') {
+        store.bashLog.push(record.b);
       }
     }
 
@@ -153,6 +172,13 @@ export class SessionStore {
     this.append({ t: 'note', text });
   }
 
+  /** Log d'une commande bash (synchrone : bufferisé, écrit au prochain flush). */
+  recordBash(rec: Omit<BashRecord, 'at'>): void {
+    const full: BashRecord = { at: new Date().toISOString(), ...rec };
+    this.bashLog.push(full);
+    this.append({ t: 'bash', b: full });
+  }
+
   /**
    * Reecrit la session apres compaction : nouveau transcript, meme identite.
    *
@@ -168,6 +194,10 @@ export class SessionStore {
     const lines: string[] = [JSON.stringify({ t: 'meta', ...this.meta })];
     for (const message of stored) lines.push(JSON.stringify({ t: 'message', m: message }));
     lines.push(JSON.stringify({ t: 'usage', input: this.usage.inputTokens, output: this.usage.outputTokens }));
+    // Le log bash et les notes survivent à la compaction : ce sont des faits,
+    // pas du transcript à résumer.
+    for (const note of this.notes) lines.push(JSON.stringify({ t: 'note', text: note }));
+    for (const b of this.bashLog) lines.push(JSON.stringify({ t: 'bash', b }));
     const tmp = `${this.file}.tmp`;
     await writeFile(tmp, `${lines.join('\n')}\n`, 'utf8');
     await rename(tmp, this.file);

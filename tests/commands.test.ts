@@ -124,3 +124,18 @@ test('/mode change le mode de permissions, /context le refleter', async () => {
   assert.match((await dispatchCommand('/mode nope', ctx))?.render ?? '', /mode inconnu/);
   assert.equal(ctx.policy.mode, 'auto', 'un mode inconnu ne change rien');
 });
+
+test('/bash affiche l\'historique des commandes avec stats', async () => {
+  const ctx = await setup(1);
+  assert.match((await dispatchCommand('/bash', ctx))?.render ?? '', /aucune commande/);
+
+  ctx.session!.recordBash({ cmd: 'npm test', code: 0, ms: 1200, outBytes: 4096, timedOut: false });
+  ctx.session!.recordBash({ cmd: 'git pus', code: 1, ms: 300, outBytes: 128, timedOut: false });
+  const text = (await dispatchCommand('/bash', ctx))?.render ?? '';
+  assert.match(text, /2 commande\(s\)/);
+  assert.match(text, /durée cumulée 1\.5 s/);
+  assert.match(text, /npm test/);
+  assert.match(text, /\[ko\(1\)\]/);
+  assert.match(text, /plus longues/);
+  assert.match(text, /récentes/);
+});

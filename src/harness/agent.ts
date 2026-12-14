@@ -243,7 +243,20 @@ export function createAgent(opts: AgentOptions): Agent {
         const started = Date.now();
         const parsedArgs = parseToolArgs(call.argsJson);
         yield { type: 'tool_request', call, args: parsedArgs.ok ? parsedArgs.value : null };
-        const { message, preview, ok } = await executeToolCall(call, { ...opts, policy, maxOutputChars }, { cwd: opts.cwd, signal, maxOutputChars, io: opts.io }, toolTimeoutMs);
+        const { message, preview, ok } = await executeToolCall(
+          call,
+          { ...opts, policy, maxOutputChars },
+          {
+            cwd: opts.cwd,
+            signal,
+            maxOutputChars,
+            io: opts.io,
+            // Le log bash part dans la session (bufferisée) : recordBash est
+            // synchrone, le flush est fait en fin de step.
+            onBash: opts.session ? (rec) => opts.session!.recordBash(rec) : undefined,
+          },
+          toolTimeoutMs,
+        );
         await persist(message);
         yield { type: 'tool_result', id: call.id, name: call.name, ok, preview, ms: Date.now() - started };
       }
@@ -281,7 +294,13 @@ export function createAgent(opts: AgentOptions): Agent {
 }
 
 type ExecuteDeps = AgentOptions & { policy: PermissionPolicy; maxOutputChars: number };
-type ToolCtx = { cwd: string; signal?: AbortSignal; maxOutputChars: number; io?: IoGuard };
+type ToolCtx = {
+  cwd: string;
+  signal?: AbortSignal;
+  maxOutputChars: number;
+  io?: IoGuard;
+  onBash?: (rec: { cmd: string; code: number | null; ms: number; outBytes: number; timedOut: boolean }) => void;
+};
 
 /** Un appel d'outil ne doit JAMAIS lever : il produit un message `tool`. */
 async function executeToolCall(
