@@ -106,6 +106,31 @@ export function truncateVisible(text: string, width: number): string {
   return out;
 }
 
+/**
+ * Sous-chaine par colonnes VISIBLES [start, end) — c'est ce qui permet de
+ * copier au caractere pres et de surligner un fragment sans casser les SGR.
+ * Un caractere large compte encore pour 1 (voir la note en tete de fichier).
+ */
+export function sliceVisible(text: string, start: number, end: number): string {
+  let out = '';
+  let used = 0;
+  let open = false;
+  for (let i = 0; i < text.length; ) {
+    const sgr = sgrAt(text, i);
+    if (sgr > 0) {
+      out += text.slice(i, i + sgr);
+      open = true;
+      i += sgr;
+      continue;
+    }
+    if (used >= end) break;
+    if (used >= start) out += text[i];
+    used += 1;
+    i += 1;
+  }
+  return open ? `${out}${ESC}0m` : out;
+}
+
 export function padVisible(text: string, width: number): string {
   const clipped = truncateVisible(text, width);
   const missing = width - visibleLength(clipped);

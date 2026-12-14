@@ -12,12 +12,12 @@
  *  - ici : le cablage avec l'agent, les commandes et les approbations.
  */
 
-import { C, FOLD_CLOSE, FOLD_OPEN, paint, REGION_CLOSE, REGION_OPEN, REGION_REPLACE_END, stripAnsi, wrapAnsi } from './ansi.ts';
+import { C, FOLD_CLOSE, FOLD_OPEN, paint, REGION_CLOSE, REGION_OPEN, REGION_REPLACE_END, sliceVisible, stripAnsi, visibleLength, wrapAnsi } from './ansi.ts';
 import { dispatchCommand, COMMANDS, type CommandContext } from './commands.ts';
 import { SessionStore } from '../harness/session.ts';
 import { createRenderer } from './render.ts';
 import { openScreen, type Key, type Screen } from './screen.ts';
-import { buildFrame, initialState, paletteItems, reduce, type CommandInfo, type FoldInfo, type TuiState } from './tui-model.ts';
+import { buildFrame, initialState, paletteItems, reduce, selectionBounds, type CommandInfo, type FoldInfo, type Selection, type TuiState } from './tui-model.ts';
 import type { ApprovalBridge } from './repl.ts';
 import type { Agent } from '../harness/agent.ts';
 import type { ApprovalRequest } from '../harness/permissions.ts';
@@ -201,20 +201,23 @@ export class Transcript {
     this.fullRebuild = true;
   }
 
-  /** Étend une sélection (index wrapped) aux lignes wrappées des mêmes lignes brutes. */
-  expandSelection(from: number, to: number): { from: number; to: number } {
+  /**
+   * Texte de la sélection, au caractère : chaque ligne de la vue est découpée
+   * en colonnes visibles entre l'ancre et le curseur. C'est ce que l'utilisateur
+   * a entouré à la souris, pas les lignes logiques qui le contiennent.
+   */
+  selectionText(sel: Selection): { text: string; rows: number } {
     this.rebuildIfNeeded();
-    let fromRaw = 0;
-    let toRaw = this.raw.length - 1;
-    for (let r = 0; r < this.raw.length; r += 1) {
-      const w = this.wrapOfRaw[r];
-      const wEnd = r + 1 < this.raw.length ? this.wrapOfRaw[r + 1] : this.wrapped.length;
-      if (w <= from && from < wEnd) fromRaw = r;
-      if (w <= to && to < wEnd) toRaw = r;
+    const { a, b } = selectionBounds(sel);
+    const out: string[] = [];
+    for (let row = a.row; row <= b.row && row < this.wrapped.length; row += 1) {
+      const line = this.wrapped[row];
+      const len = visibleLength(line);
+      const start = row === a.row ? Math.min(a.col, len) : 0;
+      const end = row === b.row ? Math.min(Math.max(b.col + 1, start), len) : len;
+      out.push(stripAnsi(sliceVisible(line, start, end)));
     }
-    const a = this.wrapOfRaw[fromRaw];
-    const b = toRaw + 1 < this.raw.length ? this.wrapOfRaw[toRaw + 1] : this.wrapped.length;
-    return { from: a, to: Math.max(0, b - 1) };
+    return { text: out.join('\n'), rows: out.length };
   }
 
   setWidth(width: number): void {
@@ -298,7 +301,8 @@ export async function startTui(opts: TuiOptions): Promise<void> {
   let current: AbortController | null = null;
   let paletteTop = screen.rows - 1;
   let paletteCount = 0;
-  let foldRows = new Map<number, string>();
+  let paletteFirst = 0;
+  let foldRows: Map<number, { id: string; folded: boolean }> = new Map();
   let rowMap: number[] = [];
   let sessionItems: CommandInfo[] = [];
   let pendingApproval: ((ok: boolean) => void) | null = null;
@@ -369,8 +373,13 @@ export async function startTui(opts: TuiOptions): Promise<void> {
     });
     paletteTop = frame.paletteTop;
     paletteCount = frame.paletteCount;
+    paletteFirst = frame.paletteFirst;
     foldRows = frame.foldRows;
     rowMap = frame.rowMap;
+    // Le rafraîchissement est le seul endroit qui connaît la hauteur réelle du
+    // transcript : on y recale `scroll`. Sans ça, une molette trop généreuse
+    // laisse un décalage fantôme qu'il faut « user » à coups de PageDown.
+    state.scroll = frame.scroll;
     screen.draw(frame.lines, frame.cursor);
   }
 
@@ -447,6 +456,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
       page,
       paletteTop,
       paletteCount,
+      paletteFirst,
       foldRows,
       rowMap,
       resolveItems: currentItems,
@@ -475,16 +485,18 @@ export async function startTui(opts: TuiOptions): Promise<void> {
         state.scroll = 0;
         return;
       case 'copy': {
-        // Sélection souris terminée : copie via OSC 52, élargie aux lignes
-        // logiques complètes. Le feedback va dans la barre d'état (notice),
-        // jamais dans le transcript.
+        // Sélection souris terminée : copie au CARACTERE (l'ancre et le
+        // curseur portent une colonne, pas une ligne). Le feedback va dans la
+        // barre d'état (notice), jamais dans le transcript.
         const sel = state.selection;
         if (sel) {
-          const view = transcript.view();
-          const exp = transcript.expandSelection(Math.min(sel.from, sel.to), Math.max(sel.from, sel.to));
-          const text = view.lines.slice(exp.from, exp.to + 1).map(stripAnsi).join('\n');
-          screen.setClipboard(text);
-          state.notice = { text: `copié ${exp.to - exp.from + 1} ligne(s) → presse-papiers`, until: Date.now() + 2500 };
+          const { text, rows } = transcript.selectionText(sel);
+          if (text !== '') screen.setClipboard(text);
+          const chars = text.replace(/\n/g, ' ').length;
+          state.notice = { text: `copié ${rows} ligne(s) · ${chars} car. → presse-papiers`, until: Date.now() + 2500 };
+          // La notice expire d'elle-même : sans ce réveil elle resterait dans
+          // la barre d'état jusqu'à la prochaine touche.
+          setTimeout(requestFrame, 2600).unref();
         }
         requestFrame();
         return;
@@ -538,7 +550,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
 
   if (opts.banner) transcript.write(opts.banner);
   transcript.write(
-    `${paint(C.dim, 'Entrée envoie · / ouvre les commandes · Ctrl+C interrompt · glisser-souris copie (OSC 52) · Ctrl+Shift+V colle')}\n`,
+    `${paint(C.dim, 'Entrée envoie · / ouvre les commandes · Ctrl+C interrompt · glisser = copie · Ctrl+Shift+V colle')}\n`,
   );
   await loadSessionItems();
   render();

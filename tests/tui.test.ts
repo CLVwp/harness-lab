@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { padVisible, truncateVisible, visibleLength, wrapAnsi } from '../src/cli/ansi.ts';
-import { parseKeys } from '../src/cli/screen.ts';
+import { createKeyParser, openScreen, osc52Supported, parseKeys } from '../src/cli/screen.ts';
 import {
   buildFrame,
   initialState,
@@ -69,7 +69,8 @@ test('parseKeys traduit fleches, souris, molette et controles', () => {
   assert.deepEqual(parseKeys('\u0003'), [{ name: 'ctrl-c' }]);
   assert.deepEqual(parseKeys('\u007F'), [{ name: 'backspace' }]);
   assert.deepEqual(parseKeys('ab'), [{ name: 'char', text: 'ab' }]);
-  assert.deepEqual(parseKeys('\u001B[200~ab\ncd\u001B[201~'), [{ name: 'char', text: 'ab\ncd' }]);
+  // Un collage multiligne est aplati : la ligne de saisie est une seule ligne.
+  assert.deepEqual(parseKeys('\u001B[200~ab\ncd\u001B[201~'), [{ name: 'char', text: 'ab cd' }]);
 });
 
 test('la palette ne s ouvre que sur le nom de commande, pas sur ses arguments', () => {
@@ -194,4 +195,147 @@ test('Transcript redecoupe progressivement une ligne qui grandit', () => {
   transcript.write('aaaa bbbb');
   transcript.write(' cccc');
   assert.deepEqual(transcript.lines(), ['aaaa bbbb', 'cccc']);
+});
+
+test('PageUp remonte dans le passe, PageDown revient vers le present', () => {
+  const base: TuiState = { ...initialState(), scroll: 10 };
+  assert.equal(reduce(base, { name: 'pgup' }, opts(base)).state.scroll, 15, 'PageUp = vers le vieux transcript');
+  assert.equal(reduce(base, { name: 'pgdn' }, opts(base)).state.scroll, 5, 'PageDown = vers le present');
+  assert.equal(
+    reduce({ ...base, scroll: 2 }, { name: 'pgdn' }, opts(base)).state.scroll,
+    0,
+    'PageDown ne passe pas sous zero',
+  );
+});
+
+test('la fenetre de palette suit la selection : on ne choisit jamais une ligne invisible', () => {
+  const rows = 20;
+  let state: TuiState = { ...initialState(), input: '/' };
+  const items = paletteItems('/', COMMANDS_INFO)!;
+  const layout = paletteLayout(rows, items.length);
+  assert.ok(items.length > layout.count, 'le test ne vaut que si la liste deborde la fenetre');
+
+  for (let i = 0; i < layout.count + 3; i += 1) state = reduce(state, { name: 'down' }, opts(state, rows)).state;
+  assert.equal(state.selected, layout.count + 3);
+
+  const frame = buildFrame({ transcript: [], state, status: ['m'], items, cols: 60, rows });
+  const paletteLines = frame.lines.slice(layout.top - 1, layout.top - 1 + layout.count);
+  assert.equal(paletteLines.filter((l) => l.includes('\u203A')).length, 1, 'la selection est visible');
+  assert.equal(frame.paletteFirst, state.selected - layout.count + 1, 'la fenetre a defile juste ce qu il faut');
+
+  // Le clic sur une row de palette doit viser l'element AFFICHE a cette row.
+  const clicked = reduce(
+    state,
+    { name: 'click', x: 2, y: layout.top },
+    { ...opts(state, rows), paletteFirst: frame.paletteFirst },
+  );
+  assert.deepEqual(clicked.action, { kind: 'submit', text: items[frame.paletteFirst].name });
+});
+
+test('un simple clic ne touche pas au presse-papiers, un glisser oui', () => {
+  const state: TuiState = { ...initialState(), selection: { fromRow: 4, fromCol: 2, toRow: 4, toCol: 2 } };
+  assert.equal(reduce(state, { name: 'mouseup', x: 3, y: 9 }, opts(state)).action, null);
+  const dragged: TuiState = { ...state, selection: { fromRow: 4, fromCol: 2, toRow: 4, toCol: 9 } };
+  assert.equal(reduce(dragged, { name: 'mouseup', x: 10, y: 9 }, opts(dragged)).action?.kind, 'copy');
+});
+
+test('un clic hors du transcript ne demarre pas de selection', () => {
+  const transcript = Array.from({ length: 4 }, (_, i) => `l${i}`);
+  const state = initialState();
+  const frame = buildFrame({ transcript, state, status: ['ETAT'], items: null, cols: 40, rows: 8 });
+  assert.equal(frame.rowMap.length, 4, 'rowMap ne couvre que les lignes reellement peintes');
+  const onBlank = reduce(state, { name: 'click', x: 2, y: 5 }, { ...opts(state, 8), rowMap: frame.rowMap });
+  assert.equal(onBlank.state.selection, null, 'une ligne vide sous le transcript ne selectionne rien');
+  const onInput = reduce(state, { name: 'click', x: 2, y: 7 }, { ...opts(state, 8), rowMap: frame.rowMap });
+  assert.equal(onInput.state.selection, null, 'la ligne de saisie ne selectionne rien');
+  const onStatus = reduce(state, { name: 'click', x: 2, y: 8 }, { ...opts(state, 8), rowMap: frame.rowMap });
+  assert.equal(onStatus.state.selection, null, 'la barre d etat ne selectionne rien');
+});
+
+test('le dessin est differentiel : seule la ligne qui change est repeinte', () => {
+  const writes: string[] = [];
+  const stdout = {
+    columns: 40,
+    rows: 6,
+    write: (chunk: string) => (writes.push(String(chunk)), true),
+    on() {},
+    removeAllListeners() {},
+  };
+  const stdin = {
+    isRaw: false,
+    setRawMode() {},
+    resume() {},
+    pause() {},
+    on() {},
+    setEncoding() {},
+    removeAllListeners() {},
+  };
+  const screen = openScreen({ stdin: stdin as never, stdout: stdout as never });
+  const adressees = (s: string) => (s.match(/\u001B\[\d+;1H/g) ?? []).length;
+
+  writes.length = 0;
+  screen.draw(['a', 'b', 'c', 'd', 'e', 'f'], { row: 6, col: 3 });
+  assert.equal(adressees(writes.join('')), 6, 'le premier cadre est peint en entier');
+
+  writes.length = 0;
+  screen.draw(['a', 'b', 'c', 'd', 'e', 'F'], { row: 6, col: 3 });
+  assert.equal(adressees(writes.join('')), 1, 'une seule ligne a bouge : pas de clignotement');
+
+  writes.length = 0;
+  screen.draw(['a', 'b', 'c', 'd', 'e', 'F'], { row: 6, col: 2 });
+  assert.equal(adressees(writes.join('')), 0, 'rien n a change : aucune ligne repeinte');
+  screen.close();
+});
+
+test('les evenements souris ne fuient plus dans la ligne de saisie', () => {
+  const E = String.fromCharCode(27);
+  // SGR, le cas normal.
+  assert.deepEqual(parseKeys(`${E}[<0;5;3M`), [{ name: 'click', x: 5, y: 3 }]);
+  // X10 : les terminaux sans ?1006h (conhost, cmd) envoient ESC[M + 3 octets.
+  // Avant, ces 3 octets partaient en clair dans la saisie.
+  const x10 = `${E}[M` + String.fromCharCode(32, 37, 35);
+  assert.deepEqual(parseKeys(x10), [{ name: 'click', x: 5, y: 3 }]);
+
+  // Sequence coupee entre deux data : rien ne doit sortir tant qu'elle est incomplete.
+  const parser = createKeyParser();
+  assert.deepEqual(parser.feed(`${E}[<0;5`), [], 'aucune touche tant que la sequence est incomplete');
+  assert.equal(parser.pending(), true);
+  assert.deepEqual(parser.feed(';3M'), [{ name: 'click', x: 5, y: 3 }]);
+  assert.equal(parser.pending(), false);
+
+  // Echap seul : garde un court instant (il peut etre le debut d'une sequence),
+  // puis tranche par le timer.
+  assert.deepEqual(parser.feed(E), []);
+  assert.deepEqual(parser.flush(), [{ name: 'escape' }]);
+
+  // Sequence tronquee au flush : jetee, jamais tapee.
+  parser.feed(`${E}[<32;5`);
+  assert.deepEqual(parser.flush(), []);
+  parser.feed(`${E}[M` + String.fromCharCode(32));
+  assert.deepEqual(parser.flush(), []);
+
+  // Echap suivi de frappe : la touche passe, le texte aussi.
+  assert.deepEqual(parseKeys(`${E}abc`), [{ name: 'escape' }, { name: 'char', text: 'abc' }]);
+});
+
+test('OSC 52 seulement la ou le terminal le comprend', () => {
+  const env = (o: Record<string, string>) => o as NodeJS.ProcessEnv;
+  assert.equal(osc52Supported(env({ WT_SESSION: 'x' }), 'win32'), true, 'Windows Terminal');
+  assert.equal(osc52Supported(env({}), 'win32'), false, 'conhost afficherait la sequence en clair');
+  assert.equal(osc52Supported(env({ TERM_PROGRAM: 'vscode' }), 'win32'), true);
+  assert.equal(osc52Supported(env({}), 'darwin'), true, 'seule voie disponible');
+});
+
+test('une fin de sequence souris livree en retard ne s ecrit pas dans la saisie', () => {
+  const E = String.fromCharCode(27);
+  const parser = createKeyParser();
+  // Le debut arrive, la fin n'arrive pas : le timer abandonne la sequence.
+  assert.deepEqual(parser.feed(`${E}[<0;41`), []);
+  assert.deepEqual(parser.flush(), [], 'tronquee : rien de tape');
+  // La fin arrive bien plus tard : avalee, jamais tapee dans la saisie.
+  assert.deepEqual(parser.feed(';12m'), []);
+  // La frappe normale reprend juste apres.
+  assert.deepEqual(parser.feed('bonjour'), [{ name: 'char', text: 'bonjour' }]);
+  // Et un evenement souris complet marche toujours.
+  assert.deepEqual(parser.feed(`${E}[<0;5;3m`), [{ name: 'mouseup', x: 5, y: 3 }]);
 });

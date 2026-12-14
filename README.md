@@ -169,7 +169,7 @@ default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░░ �
 | `Tab` | complete la commande selectionnee |
 | clic sur une commande | la selectionne et l'execute |
 | molette, `PageUp`/`PageDown` | defile le transcript |
-| **glisser la souris** | sélectionne du texte, copié au relâché (OSC 52) |
+| **glisser la souris** | sélectionne du texte **au caractère**, copié au relâché (OSC 52 + `clip`/`pbcopy` selon l'OS) |
 | **`Ctrl+Shift+V`** | colle (bracketed paste) |
 | **clic sur un bloc replié** | déplie / replie (sorties d'outils longues, thinking) |
 | `Ctrl+C` | interrompt la generation (ou quitte) |
