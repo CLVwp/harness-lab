@@ -131,7 +131,7 @@ test('buildFrame remplit exactement l ecran : transcript, palette, saisie, etat'
   const frame = buildFrame({
     transcript,
     state,
-    status: 'ETAT',
+    status: ['ETAT'],
     items: paletteItems('/', COMMANDS_INFO),
     cols: 60,
     rows: 12,
@@ -152,7 +152,7 @@ test('le defilement remonte dans le transcript sans depasser le debut', () => {
   const frame = buildFrame({
     transcript,
     state: { ...initialState(), scroll: 4 },
-    status: '',
+    status: [],
     items: null,
     cols: 40,
     rows: 8,
@@ -164,7 +164,7 @@ test('le defilement remonte dans le transcript sans depasser le debut', () => {
   const over = buildFrame({
     transcript,
     state: { ...initialState(), scroll: 999 },
-    status: '',
+    status: [],
     items: null,
     cols: 40,
     rows: 8,

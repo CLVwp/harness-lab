@@ -12,7 +12,7 @@
  *  - ici : le cablage avec l'agent, les commandes et les approbations.
  */
 
-import { ESC, wrapAnsi } from './ansi.ts';
+import { C, paint, wrapAnsi } from './ansi.ts';
 import { dispatchCommand, COMMANDS, type CommandContext } from './commands.ts';
 import { createRenderer } from './render.ts';
 import { openScreen, type Key, type Screen } from './screen.ts';
@@ -129,7 +129,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
     if (added > 0 && state.scroll > 0) state.scroll += added;
   }
 
-  function statusText(): string {
+  function statusText(): string[] {
     const used = estimateConversationTokens(agent.messages);
     const budget = Math.max(1, ctx.contextBudget);
     const filled = Math.round(Math.min(1, used / budget) * 6);
@@ -140,9 +140,9 @@ export async function startTui(opts: TuiOptions): Promise<void> {
       `contexte ~${used}/${budget} ${bar}`,
       ctx.session ? `session ${ctx.session.id.slice(0, 8)}` : 'sans session',
     ];
-    if (state.busy) parts.push('generation... (Ctrl+C pour interrompre)');
+    if (state.busy) parts.push('génération\u2026');
     if (state.scroll > 0) parts.push(`\u2191 ${state.scroll}`);
-    return ` ${parts.join('  \u00b7  ')} `;
+    return parts;
   }
 
   function render() {
@@ -220,7 +220,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
     if (!text) return;
     state.history.push(text);
     state.historyIndex = -1;
-    transcript.write(`${ESC}2m\u203A ${text}${ESC}0m\n`);
+    transcript.write(`${paint(C.accent, '\u203A ')}${paint(C.dim, text)}\n`);
     state.scroll = 0;
     if (text.startsWith('/')) void runCommand(text);
     else void runAgent(text);
@@ -300,7 +300,7 @@ export async function startTui(opts: TuiOptions): Promise<void> {
   }
 
   if (opts.banner) transcript.write(opts.banner);
-  transcript.write(`${ESC}2mEntree envoie, "/" liste les commandes, Ctrl+C interrompt.${ESC}0m\n`);
+  transcript.write(`${paint(C.dim, 'Entrée envoie · / ouvre les commandes · Ctrl+C interrompt')}\n`);
   render();
 
   if (opts.initialPrompt?.trim()) await runAgent(opts.initialPrompt.trim());

@@ -17,6 +17,28 @@
 
 export const ESC = '\u001B[';
 
+/**
+ * Palette de la TUI : un ramp de neutres graphite + UN accent (ambre doux),
+ * et des sémantiques atténués (256-color) pour ok/err/warn. Pas de 16-color
+ * vifs : la chrome reste quiet, seul le contenu de l'agent porte la vie.
+ */
+export const C = {
+  dim: '2',
+  bold: '1',
+  accent: '38;5;179', // ambre doux : prompt, nom d'outil, mode actif
+  ok: '38;5;108', // vert sauge
+  err: '38;5;167', // rouge brique
+  warn: '38;5;138', // ocre
+  muted: '38;5;245', // texte secondaire sur fond sombre
+  faint: '38;5;240', // hairlines, séparateurs
+  statusBg: '48;5;236', // à-plat de la barre d'etat (pas de video inverse)
+} as const;
+
+/** Enveloppe `text` dans un code SGR (no-op si `color` est false). */
+export function paint(code: string, text: string, color = true): string {
+  return color ? `${ESC}${code}m${text}${ESC}0m` : text;
+}
+
 /** Longueur de la sequence SGR commencant a `i` (0 si ce n'en est pas une). */
 function sgrAt(text: string, i: number): number {
   if (text[i] !== '\u001B' || text[i + 1] !== '[') return 0;
