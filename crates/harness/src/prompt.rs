@@ -61,7 +61,7 @@ pub fn build_system_prompt(opts: PromptOptions<'_>) -> String {
         opts.cwd.display()
     ));
     sections.push(format!(
-        "## Outils\nlecture: {}\necriture: {}\n\nUn outil renvoie toujours du texte. Une sortie tronquee est signalee : relance avec offset/limit plutot que de recopier.",
+        "## Outils\nlecture: {}\necriture: {}\n\nRegroupe les lectures independantes dans la meme reponse (jusqu'a quatre en parallele). Attends les resultats avant un appel qui en depend.\nUn outil renvoie toujours du texte. Une sortie tronquee est signalee : relance avec offset/limit plutot que de recopier.",
         read_only.join(", "),
         mutating.join(", ")
     ));

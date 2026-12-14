@@ -3,7 +3,7 @@
 Un harness d'agent de code lisible de bout en bout : providers réels (Ollama
 NDJSON, OpenAI SSE), boucle d'agent, 8 outils, permissions, contexte, sessions,
 compaction et une TUI ratatui. **Zéro runtime async** : `reqwest::blocking`, un
-thread pour le moteur, deux canaux `mpsc` vers l'écran.
+thread moteur et deux canaux `mpsc` par onglet.
 
 ```bash
 cargo run                            # TUI (terminal interactif)
@@ -23,7 +23,111 @@ La réserve de sortie est déduite de ce budget.
 `/clear` efface les messages de la session active, le transcript et l'historique
 de saisie. Le prompt système reste en mémoire. Les statistiques d'usage, les
 notes et le journal `/bash` sont conservés. `--no-session` désactive la
-persistance et la reprise.
+persistance et la reprise des conversations. Les réglages du studio et les
+artefacts enregistrés explicitement restent disponibles.
+
+## Studio
+
+Lancer `cargo run -- --provider mock` pour explorer l'interface sans modèle.
+La barre latérale est cliquable et se masque en dessous de 92 colonnes ou de
+20 lignes. **Ctrl+K** ouvre le menu même sur un petit écran. Taper pour filtrer,
+utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ouvrir et
+Échap pour revenir. La souris fonctionne aussi dans les listes et les palettes.
+
+| Accès | Fonction |
+|---|---|
+| F1 ou `/menu` | Commandes, dont permissions, contexte, compaction et outils |
+| F2 ou `/tabs` | Onglets ouverts, jusqu'à 32 moteurs indépendants, bots inclus |
+| F3 ou `/sessions` | Conversations sauvegardées ; `/resume <préfixe>` accepte un préfixe unique |
+| F4 ou `/project` | Dossiers enregistrés |
+| F5 ou `/artifact` | Textes du projet et textes globaux |
+| F6 ou `/workflow` | Enchaînements de prompts |
+| F7 ou `/hook` | Réactions aux événements |
+| F8 ou `/bot` | Exécution, suspension et activation des bots |
+
+**Ctrl+N** crée une session ; **Alt+←/→** change d'onglet ; **Alt+W** ferme
+l'onglet inactif au sens du moteur (aucun tour en cours). Les autres sessions
+continuent pendant la navigation. Chaque onglet conserve sa saisie, sa sélection
+et ses approbations. `?` signale une approbation en attente. Ctrl+C interrompt
+le tour actif, Ctrl+Q quitte le studio.
+
+Dans les listes F4 à F8, **Ctrl+E** prépare une modification et **Ctrl+D**
+prépare le retrait de l'élément sélectionné. Relire la commande et valider avec
+Entrée. Les noms utilisent lettres, chiffres, point, tiret ou `_`, sans espace.
+
+### Projets et artefacts
+
+```text
+/project add labo
+/project add docs ../mon dossier
+/project open docs
+/artifact set global:style Réponds en français, avec des exemples courts.
+/artifact set objectif Comparer les deux formats de journal.
+/artifact use objectif Établis un plan de test.
+/artifact save plan
+/artifact show plan
+```
+
+Sans chemin, `add` enregistre le dossier courant. `open` rejoint l'onglet du
+projet ou en ouvre un avec son propre `AGENTS.md`, sa complétion `@` et ses
+sessions `.harness/sessions`. `/project rm docs` retire seulement le raccourci.
+Le dossier canonique identifie le projet, même avec plusieurs alias.
+
+`save` enregistre la dernière réponse ; `set` écrit ou remplace un texte.
+`show` l'affiche localement ; `use` (Ctrl+U dans F5) l'envoie avec une question
+au modèle. Utiliser `global:nom` pour partager un artefact entre projets.
+Les données sont enregistrées en JSON dans `~/.harness/workspace.json`
+(`%USERPROFILE%\.harness` sous Windows), ou sous `HARNESS_HOME` si défini.
+
+### Workflows, hooks et bots
+
+```text
+/workflow set revue Lis {{input}} selon ces règles : {{artifact:global:style}} |> Résume les problèmes par priorité.
+/workflow run revue README.md
+/hook set archive workflow:revue save rapport
+/hook set alerte error notify Tour interrompu : {{input}}
+/bot set quotidien revue cron 0 9 * * 1-5
+/bot set publication revue on action:livraison
+/emit livraison README.md
+/bot pause quotidien
+/bot start quotidien
+/bot run quotidien README.md
+```
+
+- Un workflow enchaîne 1 à 16 prompts dans la même conversation. Séparateur :
+  ` |> ` avec espaces. `{{input}}` reçoit le texte de lancement ou de l'événement,
+  `{{last}}` la réponse précédente et `{{artifact:nom}}` un artefact. Tous les
+  artefacts référencés sont vérifiés avant le premier envoi. Un arrêt du moteur
+  ou une interruption annule les étapes restantes.
+- `/hook set nom événement action` accepte `notify texte`, `save nom` (artefact
+  local) ou `emit nom` (signal aux bots `action:nom`). Événements : `open`,
+  `submit`, `done` (fin du tour ou de la chaîne), `error`, `clear`, `tool:nom`
+  (succès, aperçu), `artifact:nom`, `workflow:nom` et `action:nom`. Les hooks
+  ne s'appellent pas récursivement. Un bot peut enregistrer sa réponse via
+  un hook mais ne déclenche pas d'autre bot.
+- Chaque bot utilise une nouvelle conversation **en lecture seule**, séparée
+  de la conversation source. Son onglet affiche la dernière exécution ; les
+  précédentes restent dans F3 si la persistance est active. Un lancement en
+  cours n'est pas doublé dans le studio. `pause` suspend les déclenchements
+  automatiques. Supprimer avec `/bot rm nom`, `/hook rm nom`, `/workflow rm nom`
+  ou `/artifact rm nom`. Retirer les bots liés avant de supprimer un workflow.
+- Cron en **UTC** : minute, heure, jour du mois, mois, jour de semaine
+  (dimanche 0 ou 7). Valeurs numériques, `*`, listes, plages et pas (`*/15`).
+  L'exemple démarre à 09:00 du lundi au vendredi. Le studio traite les minutes
+  à venir des projets ouverts, sans rattrapage des minutes manquées.
+
+Pour fonctionner **sans TUI**, construire avec `cargo build --release`, puis
+inviter cron ou le Planificateur de tâches Windows à lancer la première commande
+chaque minute. La seconde permet de relier une action externe à un bot.
+
+```text
+harness --cwd "/chemin/du/projet" --tick
+harness --cwd "/chemin/du/projet" --emit livraison
+```
+
+Ces commandes utilisent le provider configuré pour le processus. `--tick` fait
+un seul passage. Un verrou par projet et par bot évite les doubles départs cron
+entre le studio et le planificateur partageant le même `HARNESS_HOME`.
 
 > L'implémentation **TypeScript** d'origine (pédagogique, zéro dépendance npm,
 > `src/`) et ses 145 tests vivent sur la branche
@@ -42,6 +146,10 @@ persistance et la reprise.
 - **`BTreeMap` pour les tool calls** : les modèles locaux annoncent parfois
   l'index 1 avant l'index 0 ; l'ordre de sortie est celui des index, pas celui
   d'arrivée.
+- **Lectures parallèles** : jusqu'à quatre appels consécutifs en lecture seule
+  déjà autorisés, dans une même réponse du modèle. Chaque écriture, commande
+  shell ou demande d'approbation sépare les lots. Les résultats restent attachés
+  à leurs identifiants et sont restitués dans l'ordre demandé.
 - **Le décodage des entrées n'est plus écrit à la main.** `crossterm` livre des
   `KeyEvent`/`MouseEvent` complets (SGR, X10, urxvt, collage bracketté) : les
   440 lignes de `cli/screen.ts` et ses trois tours de bugs disparaissent.
@@ -69,6 +177,7 @@ persistance et la reprise.
 | 8 — contexte | `harness::{context,tokens}` | troncature marquée, suppression de segments, calibrage |
 | 8 — compaction | `harness::compaction` | les vieux tours deviennent un résumé (`/compact`) |
 | 9 — session | `harness::session` | JSONL append-only, reprise, journal bash |
+| 9 — espace | `harness::workspace` | projets, artefacts, hooks, workflows, cron UTC |
 | 10 — commandes | `tui::commands` | `/help /mode /tools /context /compact /clear /sessions /resume /bash /io /ssd /exit` |
 | 10 — TUI | `tui::{app,ui,transcript,clipboard}` | état, rendu, sélection au caractère, OSC 52 |
 | 10 — entrée | crossterm | **supprimé** : plus de parseur de séquences écrit à la main |
@@ -76,13 +185,14 @@ persistance et la reprise.
 ## Architecture du crate `tui`
 
 ```
-main.rs        boucle crossterm, drain du canal, rendu si `dirty`
-cli.rs         analyse des arguments (TUI ou mode -p)
+main.rs        boucle crossterm, rendu si `dirty`
+studio.rs      onglets, menus, commandes d'espace, événements et bots
+cli.rs         analyse des arguments (TUI, -p, --tick, --emit)
 config.rs      environnement -> AppConfig
 engine.rs      thread moteur : Agent + outils + session + approbations
 commands.rs    les `/` : elles pilotent l'agent, elles ne parlent pas au modèle
 app.rs         état (saisie, historique, sélection, scroll, approbation en attente)
-ui.rs          3 zones : transcript / saisie / état
+ui.rs          navigation, accueil, transcript, palette, saisie et état
 transcript.rs  recoupage maison (largeur visible, sélection au caractère)
 clipboard.rs   OSC52 (base64 maison), puis clip/pbcopy en repli
 ```

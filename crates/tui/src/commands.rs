@@ -54,8 +54,6 @@ pub fn dispatch(
             agent.set_history(Vec::new());
             Some(Outcome::Clear)
         }
-        "/sessions" => render(sessions(cfg)),
-        "/resume" => render(resume(agent, cfg, arg)),
         "/bash" => render(bash(agent)),
         "/io" => render(
             "garde-fou I/O : absent de la version Rust (le compteur d'ecritures TS n'a pas ete porte).".into(),
@@ -68,8 +66,24 @@ pub fn dispatch(
 /// La table des commandes. Une seule, pour deux lecteurs : `/help` la liste, la
 /// palette `/` la complete. Deux tables divergeraient au premier ajout — et
 /// c'est exactement comme ca qu'une commande devient invisible.
-pub const COMMANDS: [(&str, &str); 12] = [
+pub const COMMANDS: [(&str, &str); 22] = [
     ("/help", "liste les commandes disponibles"),
+    ("/new", "nouvel onglet de session"),
+    ("/tabs", "sessions ouvertes · Alt + flèches"),
+    ("/close", "fermer l'onglet actif"),
+    ("/project [add|open|rm]", "espaces de travail"),
+    (
+        "/artifact [set|save|show|use|rm]",
+        "texte local ou global:nom",
+    ),
+    ("/workflow [set|run|rm]", "enchaîner des prompts avec |>"),
+    ("/hook [set|rm]", "événement → notify, save ou emit"),
+    (
+        "/bot [set|pause|start|run|rm]",
+        "workflow sur cron UTC ou événement",
+    ),
+    ("/emit <nom> [texte]", "déclencher action:nom"),
+    ("/menu", "explorer · Ctrl+K"),
     (
         "/mode [m]",
         "permissions : read-only | default | accept | auto",
@@ -94,7 +108,14 @@ fn help() -> String {
     for (name, description) in COMMANDS {
         let _ = writeln!(out, "  {name:<12} {description}");
     }
-    out.push_str("\nRaccourcis: Entree = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = defiler.\n");
+    out.push_str("\nCtrl+K : explorer · Ctrl+N : session · Alt+←/→ : changer · Ctrl+W : supprimer un mot\n\
+        /project add nom [dossier] · /project open nom\n\
+        /artifact set global:style texte · /artifact save note · /artifact use note question\n\
+        /workflow set revue Analyse |> Résume · /workflow run revue\n\
+        /hook set mémoire done save dernier · /emit livraison\n\
+        /bot set matin revue cron 0 9 * * 1-5 · /bot set suivi revue on action:livraison\n\
+        Événements : open, submit, done, error, clear, tool:nom, artifact:nom, workflow:nom, action:nom\n\
+        Entrée = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = défiler.\n");
     out.push_str("Souris: glisser sur le transcript selectionne AU CARACTERE et copie (OSC52).");
     out
 }
@@ -215,71 +236,23 @@ fn compact(agent: &mut Agent, cfg: &AppConfig, provider: &dyn Provider) -> Strin
     }
 }
 
-fn sessions(cfg: &AppConfig) -> String {
-    let infos = SessionStore::inspect(&cfg.session_dir);
-    if infos.is_empty() {
-        return format!("aucune session dans {}", cfg.session_dir.display());
-    }
-    let mut out = format!(
-        "sessions dans {} ({})\n",
-        cfg.session_dir.display(),
-        infos.len()
-    );
-    for info in infos {
-        let created = info
-            .meta
-            .created_at
-            .get(..16)
-            .unwrap_or(&info.meta.created_at)
-            .replace('T', " ");
-        let _ = writeln!(
-            out,
-            "  {}  {created}  {}/{}  {} msg  {} o\n    {}",
-            info.meta.id,
-            info.meta.provider,
-            info.meta.model,
-            info.messages,
-            info.bytes,
-            info.first_user.unwrap_or_default()
-        );
-    }
-    out.push_str("\nreprendre : /resume <id>");
-    out
-}
-
-fn resume(agent: &mut Agent, cfg: &AppConfig, arg: &str) -> String {
+pub fn session_id(cfg: &AppConfig, arg: &str) -> Result<String, String> {
     if !cfg.persist {
-        return "reprise desactivee par --no-session".into();
+        return Err("Reprise désactivée par --no-session".into());
     }
     if arg.is_empty() {
-        return "usage: /resume <id ou prefixe> \u{2014} /sessions liste les ids".into();
+        return Err("/resume <id ou préfixe> · /sessions pour les identifiants".into());
     }
     let sessions = SessionStore::list(&cfg.session_dir);
-    let meta = if let Some(exact) = sessions.iter().find(|m| m.id == arg) {
-        exact
-    } else {
-        let mut candidates = sessions.iter().filter(|m| m.id.starts_with(arg));
-        let Some(first) = candidates.next() else {
-            return format!("aucune session ne commence par {arg}");
-        };
-        if candidates.next().is_some() {
-            return format!("prefixe ambigu : {arg} (voir /sessions)");
-        }
-        first
-    };
-    match SessionStore::open(&cfg.session_dir, &meta.id) {
-        Ok(store) => {
-            let history = store.messages();
-            let count = history.len();
-            agent.set_history(history);
-            // `store` n'est plus utilise apres : on le deplace au lieu de
-            // cloner un `Arc` qui n'a qu'un proprietaire.
-            let store = std::sync::Arc::new(store);
-            agent.set_session(Some(store));
-            format!("session reprise : {} ({count} messages)", meta.id)
-        }
-        Err(error) => format!("session {} illisible: {error}", meta.id),
+    if sessions.iter().any(|m| m.id == arg) {
+        return Ok(arg.into());
     }
+    let mut candidates = sessions.into_iter().filter(|m| m.id.starts_with(arg));
+    let first = candidates.next().ok_or("Session introuvable · /sessions")?;
+    if candidates.next().is_some() {
+        return Err("Préfixe ambigu · /sessions".into());
+    }
+    Ok(first.id)
 }
 
 // Les `as f64` de ce bloc ne servent qu'a produire un affichage lisible

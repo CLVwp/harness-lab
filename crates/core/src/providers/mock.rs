@@ -72,6 +72,7 @@ fn chunks(text: &str, size: usize) -> Vec<String> {
 
 pub struct MockProvider {
     turns: Vec<MockTurn>,
+    fallback: Option<MockTurn>,
     model: String,
     delay: Option<std::time::Duration>,
     /// Le scenario avance a chaque appel : comme un vrai modele, il ne rejoue
@@ -84,6 +85,7 @@ impl MockProvider {
     pub fn new(turns: Vec<MockTurn>) -> Self {
         Self {
             turns,
+            fallback: None,
             model: "mock-1".to_string(),
             delay: None,
             cursor: Mutex::new(0),
@@ -94,6 +96,14 @@ impl MockProvider {
     pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
         self.delay = Some(delay);
         self
+    }
+
+    // Un scenario de test reste fini. La demonstration interactive doit, elle,
+    // pouvoir repondre a plusieurs etapes d'un meme workflow.
+    pub(super) fn repeating(turn: MockTurn) -> Self {
+        let mut provider = Self::new(Vec::new());
+        provider.fallback = Some(turn);
+        provider
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
@@ -141,7 +151,7 @@ impl Provider for MockProvider {
             .push(req.clone());
         let turn = {
             let mut cursor = self.cursor.lock().expect("mutex empoisonne");
-            let turn = self.turns.get(*cursor).cloned();
+            let turn = self.turns.get(*cursor).or(self.fallback.as_ref()).cloned();
             *cursor += 1;
             turn
         };

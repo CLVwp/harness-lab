@@ -15,6 +15,8 @@ Usage:
   harness                       TUI (terminal interactif)
   harness -p \"ta demande\"        mode non interactif : reponse sur stdout puis sortie
   harness --resume <id>         reprendre une session en TUI
+  harness --tick                lancer les bots cron dus cette minute UTC
+  harness --emit <action>       déclencher les bots liés à action:nom
 
 Options:
   --provider <ollama|openai|mock>  provider d'inference
@@ -36,6 +38,7 @@ pub struct Cli {
     pub cfg: AppConfig,
     /// `Some` = mode non interactif : on repond puis on sort.
     pub prompt: Option<String>,
+    pub trigger: Option<String>,
     pub help: bool,
 }
 
@@ -60,6 +63,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut max_steps = None;
     let mut context_budget = None;
     let mut prompt = None;
+    let mut trigger = None;
     let mut help = false;
     let mut no_session = false;
     let mut mode_override: Option<PermissionMode> = None;
@@ -70,6 +74,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         match arg {
             "-h" | "--help" => help = true,
             "-p" | "--print" => prompt = Some(value(args, &mut index, arg)?),
+            "--tick" | "--emit" => {
+                if trigger.is_some() {
+                    return Err("Choisir un seul déclencheur".into());
+                }
+                trigger = Some(if arg == "--tick" {
+                    String::new()
+                } else {
+                    let event = format!("action:{}", value(args, &mut index, arg)?);
+                    harness::workspace::check_event(&event)?;
+                    event
+                });
+            }
             "--provider" => {
                 let raw = value(args, &mut index, arg)?;
                 provider =
@@ -136,7 +152,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         cfg.session = None;
         cfg.persist = false;
     }
-    Ok(Cli { cfg, prompt, help })
+    if trigger.is_some() && (prompt.is_some() || cfg.session.is_some()) {
+        return Err("Les bots utilisent leur propre session, sans -p ni --resume".into());
+    }
+    Ok(Cli {
+        cfg,
+        prompt,
+        help,
+        trigger,
+    })
 }
 
 fn number(args: &[String], index: &mut usize, name: &str) -> Result<u64, String> {

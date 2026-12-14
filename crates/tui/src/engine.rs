@@ -31,11 +31,16 @@ const ARGS_PREVIEW: usize = 120;
 pub enum Cmd {
     /// Une ligne tapee : commande `/...` ou prompt utilisateur.
     Line(String),
+    Prompt(String),
     Shutdown,
 }
 
 /// Ce que le moteur renvoie.
 pub enum Out {
+    Session(String),
+    Previous(String),
+    Finished(StopReason, String),
+    Tool(String, String),
     /// Morceau de reponse du modele (a coller tel quel).
     Text(String),
     /// Ligne systeme deja mise en forme (finit par un saut de ligne).
@@ -85,6 +90,10 @@ impl Engine {
         let _ = self.cmd.send(Cmd::Line(line.into()));
     }
 
+    pub fn prompt(&self, text: String) {
+        let _ = self.cmd.send(Cmd::Prompt(text));
+    }
+
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Relaxed);
     }
@@ -94,10 +103,14 @@ impl Engine {
     }
 
     /// Non bloquant : la boucle de rendu ne doit jamais attendre le moteur.
-    /// Un canal casse se lit comme "plus rien a venir" — l'UI ne panique pas
-    /// parce que le thread est mort avant elle.
+    /// Les tests d'un seul tour ne demandent pas le diagnostic de deconnexion.
+    #[cfg(test)]
     pub fn try_recv(&self) -> Option<Out> {
         self.out.try_recv().ok()
+    }
+
+    pub fn receive(&self) -> Result<Out, std::sync::mpsc::TryRecvError> {
+        self.out.try_recv()
     }
 }
 
@@ -189,6 +202,25 @@ fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicB
     // en cours, pas attendre la fin du tour.
     agent.set_abort(abort);
 
+    if let Some(session) = agent.session() {
+        let _ = out.send(Out::Session(session.meta.id.clone()));
+        for message in agent.messages().iter().skip(1) {
+            let prefix = match message {
+                harness_core::types::Message::User { .. } => "\n› ",
+                harness_core::types::Message::Tool { .. } => "  · ",
+                _ => "",
+            };
+            let _ = out.send(Out::Line(format!("{prefix}{}\n", message.content())));
+        }
+        if let Some(last) = agent
+            .messages()
+            .iter()
+            .rev()
+            .find(|m| matches!(m, harness_core::types::Message::Assistant { .. }))
+        {
+            let _ = out.send(Out::Previous(last.content().to_string()));
+        }
+    }
     let _ = out.send(Out::Status(status_line(cfg, &agent)));
 
     while let Ok(command) = cmd.recv() {
@@ -215,13 +247,32 @@ fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicB
                     }
                 }
             }
-            Cmd::Line(line) => {
+            Cmd::Line(line) | Cmd::Prompt(line) => {
                 let _ = out.send(Out::Busy(true));
                 let _ = out.send(Out::Line(format!("\n\u{203A} {}\n\n", line.trim())));
-                let sink = out.clone();
-                agent.send(&line, &mut |event| forward(event, &sink));
+                let mut finished = (StopReason::Error, String::new());
+                agent.send(&line, &mut |mut event| {
+                    match &mut event {
+                        AgentEvent::Done {
+                            stop_reason, text, ..
+                        } => {
+                            finished = (*stop_reason, std::mem::take(text));
+                        }
+                        AgentEvent::ToolResult {
+                            name,
+                            ok: true,
+                            preview,
+                            ..
+                        } => {
+                            let _ = out.send(Out::Tool(name.clone(), preview.clone()));
+                        }
+                        _ => {}
+                    }
+                    forward(event, &out)
+                });
                 let _ = out.send(Out::Busy(false));
                 let _ = out.send(Out::Status(status_line(cfg, &agent)));
+                let _ = out.send(Out::Finished(finished.0, finished.1));
             }
         }
     }

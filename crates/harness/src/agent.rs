@@ -9,7 +9,7 @@
 
 use crate::args::{ParsedArgs, parse_tool_args};
 use crate::context::{ContextOptions, fit_context};
-use crate::permissions::{ApprovalRequest, Policy, authorize};
+use crate::permissions::{ApprovalRequest, Decision, Policy, authorize};
 use crate::retry::{RetryOptions, stream_with_retry};
 use crate::session::SessionStore;
 use crate::tools::{ToolContext, ToolRegistry};
@@ -402,38 +402,13 @@ impl Agent {
                 return;
             }
 
-            // --- Execution des outils, sequentielle (l'ordre = les dependances).
-            // `turn.tool_calls` est deplace : la copie envoyee au message
-            // assistant a deja ete faite, le tour n'en a plus besoin.
-            for call in turn.tool_calls {
-                let started = Instant::now();
-                let parsed = parse_tool_args(&call.args_json);
-                let args_ok = matches!(parsed, ParsedArgs::Ok { .. });
-                if !send_event(
-                    sink,
-                    AgentEvent::ToolRequest {
-                        call: call.clone(),
-                        args_ok,
-                    },
-                ) {
+            let mut calls = turn.tool_calls.as_slice();
+            while !calls.is_empty() {
+                let (batch, rest) = calls.split_at(self.batch_size(calls));
+                if !self.execute_batch(batch, sink) {
                     return;
                 }
-                let message = self.execute(&call, parsed);
-                let ok = !matches!(&message, Message::Tool { is_error: true, .. });
-                let content = message.content().to_string();
-                let preview = truncate_preview(&content);
-                self.persist(message);
-                let event = AgentEvent::ToolResult {
-                    id: call.id,
-                    name: call.name,
-                    ok,
-                    preview,
-                    ms: started.elapsed().as_millis(),
-                    content,
-                };
-                if !send_event(sink, event) {
-                    return;
-                }
+                calls = rest;
             }
             self.flush_session(sink);
         }
@@ -448,11 +423,99 @@ impl Agent {
         );
     }
 
+    // Toute mutation ou approbation constitue une barriere entre deux lots.
+    fn batch_size(&self, calls: &[ToolCall]) -> usize {
+        let policy = self.opts.policy.lock().expect("policy");
+        calls
+            .iter()
+            .take(4)
+            .take_while(|call| {
+                policy.decision_for(&call.name) == Decision::Allow
+                    && self
+                        .opts
+                        .registry
+                        .get(&call.name)
+                        .is_some_and(crate::tools::Tool::read_only)
+            })
+            .count()
+            .max(1)
+    }
+
+    fn execute_batch(&mut self, calls: &[ToolCall], sink: &mut Emit<'_>) -> bool {
+        let mut jobs = Vec::new();
+        for call in calls {
+            let parsed = parse_tool_args(&call.args_json);
+            if !send_event(
+                sink,
+                AgentEvent::ToolRequest {
+                    call: call.clone(),
+                    args_ok: matches!(parsed, ParsedArgs::Ok { .. }),
+                },
+            ) {
+                return false;
+            }
+            jobs.push((call, parsed));
+        }
+        let run = |(call, parsed): (&ToolCall, ParsedArgs)| {
+            let started = Instant::now();
+            let message = self.execute(call, parsed);
+            (message, started.elapsed().as_millis())
+        };
+        // La jointure dans l'ordre des requetes garde le JSONL et le modele
+        // synchronises, meme si la derniere lecture termine la premiere.
+        let results = if jobs.len() == 1 {
+            vec![run(jobs.pop().unwrap())]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|job| scope.spawn(move || run(job)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .zip(calls)
+                    .map(|(handle, call)| {
+                        handle.join().unwrap_or_else(|_| {
+                            (
+                                Message::tool(
+                                    call.id.clone(),
+                                    call.name.clone(),
+                                    "lecture interrompue",
+                                    true,
+                                ),
+                                0,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (call, (message, ms)) in calls.iter().zip(results) {
+            let content = message.content().to_string();
+            let event = AgentEvent::ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: !matches!(&message, Message::Tool { is_error: true, .. }),
+                preview: truncate_preview(&content),
+                ms,
+                content,
+            };
+            self.persist(message);
+            if !send_event(sink, event) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Un appel d'outil ne doit JAMAIS faire echouer la boucle : il produit un
     /// message `tool`, erreur comprise.
     fn execute(&self, call: &ToolCall, parsed: ParsedArgs) -> Message {
         let fail =
             |content: String| Message::tool(call.id.clone(), call.name.clone(), content, true);
+        if self.opts.abort.load(Ordering::Relaxed) {
+            return fail("outil annule".into());
+        }
         let Some(tool) = self.opts.registry.get(&call.name) else {
             let known = self.opts.registry.names().join(", ");
             return fail(format!(
@@ -590,6 +653,99 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, AgentEvent::TurnStart { step: 1 }))
+        );
+    }
+
+    #[test]
+    fn two_reads_can_reach_the_same_rendezvous() {
+        use crate::tools::{Tool, ToolResult};
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Rendezvous(Mutex<usize>, Condvar);
+        impl Tool for Rendezvous {
+            fn name(&self) -> &'static str {
+                "read_file"
+            }
+            fn description(&self) -> &'static str {
+                "lecture de test"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type":"object","properties":{}})
+            }
+            fn read_only(&self) -> bool {
+                true
+            }
+            fn run(&self, _: &Value, _: &ToolContext) -> ToolResult {
+                let mut count = self.0.lock().unwrap();
+                *count += 1;
+                self.1.notify_all();
+                // Un moteur sequentiel doit echouer sans bloquer toute la suite.
+                let (count, _) = self
+                    .1
+                    .wait_timeout_while(count, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap();
+                if *count == 2 {
+                    ToolResult::ok("ensemble")
+                } else {
+                    ToolResult::err("lecture isolée")
+                }
+            }
+        }
+        let mut a = agent(
+            MockProvider::new(vec![
+                MockTurn::tools(&[("read_file", "{}"), ("read_file", "{}")]),
+                MockTurn::text("fin"),
+            ]),
+            &[],
+        );
+        a.opts.registry =
+            Arc::new(ToolRegistry::new(vec![Box::new(Rendezvous::default())]).unwrap());
+        let events = collect(&mut a, "lectures");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolResult { ok: true, .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn reads_are_batched_in_order_with_write_barriers() {
+        let mut a = agent(
+            MockProvider::new(vec![
+                MockTurn::tools(&[
+                    ("glob", "{}"),
+                    ("grep", "{}"),
+                    ("write_file", "{}"),
+                    ("read_file", "{}"),
+                ]),
+                MockTurn::text("fin"),
+            ]),
+            &[],
+        );
+        let events: Vec<_> = collect(&mut a, "lot")
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolRequest { call, .. } => Some(format!("+{}", call.name)),
+                AgentEvent::ToolResult { name, .. } => Some(format!("-{name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "+glob",
+                "+grep",
+                "-glob",
+                "-grep",
+                "+write_file",
+                "-write_file",
+                "+read_file",
+                "-read_file"
+            ]
         );
     }
 

@@ -7,18 +7,23 @@
 
 use crate::app::App;
 use crate::complete::Kind;
+use crate::studio::{PAGES, Studio};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
-const ACCENT: Color = Color::Rgb(216, 178, 106);
-const MUTED: Color = Color::Rgb(150, 150, 150);
+const BG: Color = Color::Rgb(16, 20, 26);
+const PANEL: Color = Color::Rgb(23, 29, 37);
+const FIELD: Color = Color::Rgb(31, 39, 49);
+const INK: Color = Color::Rgb(226, 232, 240);
+const ACCENT: Color = Color::Rgb(111, 221, 193);
+const MUTED: Color = Color::Rgb(151, 166, 185);
 const ADDED: Color = Color::Rgb(120, 200, 120);
 const REMOVED: Color = Color::Rgb(230, 120, 120);
 const HUNK: Color = Color::Rgb(120, 170, 220);
-const SELECTED: Color = Color::Rgb(58, 58, 58);
+const SELECTED: Color = Color::Rgb(33, 65, 66);
 
 fn accent() -> Style {
     Style::default().fg(ACCENT)
@@ -28,29 +33,328 @@ fn muted() -> Style {
     Style::default().fg(MUTED)
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+fn paint(frame: &mut Frame, area: Rect, bg: Color) {
+    frame.render_widget(
+        Block::default().style(Style::default().bg(bg).fg(INK)),
+        area,
+    );
+}
+
+fn row(area: Rect, y: u16) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(y),
+        area.width,
+        u16::from(y < area.height),
+    )
+}
+
+fn inset(mut area: Rect, x: u16, y: u16) -> Rect {
+    area.x += x;
+    area.y += y;
+    area.width = area.width.saturating_sub(2 * x);
+    area.height = area.height.saturating_sub(2 * y);
+    area
+}
+
+pub fn studio(frame: &mut Frame, state: &mut Studio) {
     let area = frame.area();
+    state.hits.clear();
+    paint(frame, area, BG);
+    let wide = area.width >= 92 && area.height >= 20;
+    let compact = area.height < 10 || area.width < 36;
+    let nav = if wide { 26 } else { 0 };
+    let [header, body] = Layout::vertical([
+        Constraint::Length(if compact { 0 } else { 1 }),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let [rail, main] =
+        Layout::horizontal([Constraint::Length(nav), Constraint::Min(0)]).areas(body);
+    let tab = &state.tabs[state.active];
+    let root = &tab.cfg.cwd;
+    let project = state
+        .workspace
+        .projects
+        .iter()
+        .find(|(_, path)| *path == root)
+        .map_or_else(
+            || {
+                root.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            },
+            |(name, _)| name.clone(),
+        );
+    if !compact {
+        paint(frame, header, FIELD);
+        let [brand, title, menu] = Layout::horizontal([
+            Constraint::Length(14),
+            Constraint::Min(0),
+            Constraint::Length(14),
+        ])
+        .areas(header);
+        frame.render_widget(
+            Line::styled("  ◈  harness", accent().add_modifier(Modifier::BOLD)),
+            brand,
+        );
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(format!("{project}  /  "), muted()),
+                Span::raw(&tab.title),
+            ]),
+            title,
+        );
+        frame.render_widget(Line::styled("  Ctrl K   ☰ ", accent()), menu);
+        state.hits.push((menu, "/menu".into()));
+        state.hits.push((title, "/tabs".into()));
+        state.hits.push((brand, "/project".into()));
+    }
+    if wide {
+        paint(frame, rail, PANEL);
+        let side = inset(rail, 1, 1);
+        frame.render_widget(Line::styled("  ESPACE DE TRAVAIL", muted()), row(side, 0));
+        for (y, n) in [3, 2, 4, 5, 6, 7, 0].into_iter().enumerate() {
+            let r = row(side, y as u16 + 2);
+            let selected = state.menu.as_ref().is_some_and(|m| m.page == n);
+            let style = if selected {
+                accent().bg(SELECTED)
+            } else {
+                Style::default().fg(INK)
+            };
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(format!("  {:<15}", PAGES[n]), style),
+                    Span::styled(format!(" F{}", n + 1), muted()),
+                ]),
+                r,
+            );
+            state.hits.push((r, crate::studio::PAGE_COMMANDS[n].into()));
+        }
+        frame.render_widget(
+            Line::styled(format!("  ONGLETS   {}", state.tabs.len()), muted()),
+            row(side, 10),
+        );
+        let space = side.height.saturating_sub(13) as usize;
+        let first = (state.active + 1).saturating_sub(space);
+        for (pos, (idx, t)) in state
+            .tabs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(space)
+            .enumerate()
+        {
+            let r = row(side, 11 + pos as u16);
+            let focused = idx == state.active;
+            let style = if focused {
+                accent().bg(SELECTED).add_modifier(Modifier::BOLD)
+            } else {
+                muted()
+            };
+            let mark = if t.app.pending.is_some() {
+                '?'
+            } else if t.app.busy {
+                t.app.spinner()
+            } else if t.failed {
+                '!'
+            } else if focused {
+                '▎'
+            } else {
+                '·'
+            };
+            frame.render_widget(
+                Paragraph::new(clip(format!(" {mark} {}", t.title), side.width as usize))
+                    .style(style),
+                r,
+            );
+            state.hits.push((r, format!("/tabs {}", idx + 1)));
+        }
+        let add = row(side, side.height - 1);
+        frame.render_widget(Line::styled("  +  Session     Ctrl N", accent()), add);
+        state.hits.push((add, "/new".into()));
+    }
+    let chat = if compact { main } else { inset(main, 2, 0) };
+    state.chat = chat;
+    let app = &mut state.tabs[state.active].app;
+    let empty = app.transcript.len() == 1 && app.transcript.lines()[0].is_empty() && !app.busy;
+    draw_area(frame, app, chat);
+    if let Some(p) = &app.palette {
+        for offset in 0..p.visible().len() {
+            state.hits.push((
+                row(chat, (app.viewport + offset) as u16),
+                format!("!{}", p.first + offset),
+            ));
+        }
+    }
+    if empty && app.viewport >= 9 && chat.width >= 42 {
+        let mut welcome = chat;
+        welcome.width = chat.width.min(60);
+        welcome.x += (chat.width - welcome.width) / 2;
+        welcome.y += (app.viewport as u16 - 9) / 2;
+        welcome.height = 9;
+        frame.render_widget(
+            Line::styled(
+                "◈  Nouvelle conversation",
+                accent().add_modifier(Modifier::BOLD),
+            ),
+            row(welcome, 0),
+        );
+        frame.render_widget(
+            Line::styled(format!("Dans {project}"), muted()),
+            row(welcome, 1),
+        );
+        for (i, (label, hint, cmd)) in [
+            ("Reprendre une session", "F3", "/sessions"),
+            ("Parcourir les artefacts", "F5", "/artifact"),
+            ("Exécuter un workflow", "F6", "/workflow"),
+            ("Configurer un bot", "F8", "/bot"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = row(welcome, 3 + i as u16);
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled("  ›  ", accent()),
+                    Span::raw(format!("{label:<29}")),
+                    Span::styled(hint, muted()),
+                ]),
+                r,
+            );
+            state.hits.push((r, cmd.into()));
+        }
+        frame.render_widget(
+            Line::styled("  / Commandes    @ Fichiers    Ctrl K Menu", muted()),
+            row(welcome, 8),
+        );
+    }
+    if let Some(menu) = &state.menu {
+        let width = main.width.min(76);
+        let height = main.height.min(18);
+        if width < 8 || height < 5 {
+            return;
+        }
+        let panel = Rect::new(
+            main.x + (main.width - width) / 2,
+            main.y + (main.height - height) / 2,
+            width,
+            height,
+        );
+        state.hits.retain(|(rect, _)| !panel.intersects(*rect));
+        frame.render_widget(Clear, panel);
+        paint(frame, panel, PANEL);
+        frame.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(accent())
+                .title(format!(
+                    "  {}   {}/{}  ",
+                    PAGES[menu.page],
+                    menu.page + 1,
+                    PAGES.len()
+                )),
+            panel,
+        );
+        let inside = inset(panel, 2, 1);
+        let search = row(inside, 0);
+        frame.render_widget(
+            Paragraph::new(format!("  /  {}", menu.query)).style(Style::default().bg(FIELD)),
+            search,
+        );
+        let col = u16::try_from(5 + menu.query.chars().count())
+            .unwrap_or(u16::MAX)
+            .min(search.width.saturating_sub(1));
+        frame.set_cursor_position(Position::new(search.x + col, search.y));
+        let count = menu.filtered().count();
+        let capacity = inside.height.saturating_sub(3) as usize;
+        let start = (menu.selected + 1).saturating_sub(capacity);
+        if count == 0 {
+            frame.render_widget(Line::styled("  Aucun résultat", muted()), row(inside, 2));
+        }
+        for (pos, (idx, item)) in menu
+            .filtered()
+            .enumerate()
+            .skip(start)
+            .take(capacity)
+            .enumerate()
+        {
+            let r = row(inside, 2 + pos as u16);
+            let active = idx == menu.selected;
+            if active {
+                paint(frame, r, SELECTED);
+            }
+            let [name, detail] =
+                Layout::horizontal([Constraint::Percentage(44), Constraint::Fill(1)]).areas(r);
+            frame.render_widget(
+                Line::styled(
+                    clip(
+                        format!(" {} {}", if active { "›" } else { " " }, item.label),
+                        name.width as usize,
+                    ),
+                    if active { accent() } else { Style::default() },
+                ),
+                name,
+            );
+            frame.render_widget(
+                Line::styled(clip(item.detail.clone(), detail.width as usize), muted()),
+                detail,
+            );
+            state.hits.push((r, format!("#{idx}")));
+        }
+        let hints = match menu.page {
+            4 => "↔ Pages  Ctrl+U Utiliser  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
+            3..=7 => "↔ Pages  Entrée  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
+            _ => "↔ Rubriques   ↑↓ Choisir   Entrée   Esc",
+        };
+        frame.render_widget(
+            Line::styled(format!(" {hints}  ·  {count}"), muted()),
+            row(inside, inside.height - 1),
+        );
+    }
+}
+
+#[cfg(test)]
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    draw_area(frame, app, frame.area());
+}
+
+fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
     // La hauteur de la barre d'etat s'adapte : une question d'approbation peut
     // etre longue, et la couper serait le pire moment.
-    let status_height = if app.pending.is_some() { 2 } else { 1 };
+    let status_height = app.pending.as_ref().map_or(1, |q| {
+        ((q.chars().count() + 2).div_ceil(area.width as usize) as u16 + 1)
+            .min(area.height.saturating_sub(2))
+            .max(1)
+    });
+    let roomy = area.height >= 12 && area.width >= 48;
+    let input_height = if roomy { 3 } else { 1 };
     // La palette prend la hauteur de ce qu'elle propose, et rien du tout quand
     // il n'y a rien a proposer : le transcript reprend la place.
-    let palette_height = app.palette.as_ref().map_or(0, |p| p.window() as u16);
+    let palette_height = app
+        .palette
+        .as_ref()
+        .map_or(0, |p| p.window() as u16)
+        .min(area.height.saturating_sub(input_height + status_height + 1));
     let chunks = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(palette_height),
-        Constraint::Length(1),
+        Constraint::Length(input_height),
         Constraint::Length(status_height),
     ])
     .split(area);
     app.viewport = chunks[0].height as usize;
 
     // --- Transcript, ancre en bas, `scroll` remonte dans le passe.
-    let start = app.view_start();
     let width = chunks[0].width as usize;
     if width > 0 {
         app.set_width(width);
     }
+    let start = app.view_start();
     let lines: Vec<Line> = app
         .transcript
         .lines()
@@ -88,7 +392,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 }
             })
             .collect();
-        frame.render_widget(Paragraph::new(rows), chunks[1]);
+        frame.render_widget(
+            Paragraph::new(rows).style(Style::default().bg(PANEL)),
+            chunks[1],
+        );
     }
 
     // --- Ligne de saisie. Deux colonnes sont prises par le chevron : c'est la
@@ -97,7 +404,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // les touches, et la question vit dans la barre d'etat. La peindre aux deux
     // endroits doublait le texte le plus long de l'ecran, justement celui qu'on
     // doit lire avant d'autoriser un outil.
-    let (visible, offset) = app.input_window((chunks[2].width as usize).saturating_sub(2));
+    paint(frame, chunks[2], FIELD);
+    let input = if roomy {
+        frame.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(if app.busy { accent() } else { muted() }),
+            chunks[2],
+        );
+        inset(chunks[2], 2, 1)
+    } else {
+        chunks[2]
+    };
+    let (visible, offset) = app.input_window((input.width as usize).saturating_sub(2));
     match &app.pending {
         Some(_) => frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -107,25 +426,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     Style::default().fg(Color::Rgb(120, 200, 120)),
                 ),
             ])),
-            chunks[2],
+            input,
         ),
         None => {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("\u{203A} ", accent()),
-                    Span::raw(visible),
+                    if visible.is_empty() && roomy {
+                        Span::styled("Votre message…    / commandes    @ fichiers", muted())
+                    } else {
+                        Span::raw(visible)
+                    },
                 ])),
-                chunks[2],
+                input,
             );
             // Le curseur suit la saisie. Pendant une approbation il n'y a rien
             // a taper : pas de caret, sinon il clignote sur une invite qui ne
             // prend pas de texte.
-            let col = chunks[2]
+            let col = input
                 .x
                 .saturating_add(2)
                 .saturating_add(u16::try_from(app.cursor - offset).unwrap_or(u16::MAX))
-                .min(chunks[2].right().saturating_sub(1));
-            frame.set_cursor_position(Position::new(col, chunks[2].y));
+                .min(input.right().saturating_sub(1));
+            if !input.is_empty() {
+                frame.set_cursor_position(Position::new(col, input.y));
+            }
         }
     }
 
@@ -164,8 +489,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         None => Paragraph::new(Line::from(shorten(segments, chunks[3].width as usize))),
     };
     frame.render_widget(
-        bar.style(Style::default().bg(Color::Rgb(38, 38, 38)))
-            .wrap(Wrap { trim: true }),
+        bar.style(Style::default().bg(BG)).wrap(Wrap { trim: true }),
         chunks[3],
     );
 }
@@ -225,7 +549,13 @@ fn clip(text: String, width: usize) -> String {
 /// brut ; c'est ici, et nulle part ailleurs, qu'on decide qu'un `+` est un
 /// ajout et qu'un `-` est une suppression.
 fn prefix_style(text: &str) -> Style {
-    if text.starts_with("\u{25B8} ") || text.starts_with("\u{25BE} ") {
+    if text.starts_with("› ") {
+        accent().add_modifier(Modifier::BOLD)
+    } else if text.starts_with("  ✗") {
+        Style::default().fg(REMOVED)
+    } else if text.starts_with("  ✓") || text.starts_with("  ·") {
+        muted()
+    } else if text.starts_with("\u{25B8} ") || text.starts_with("\u{25BE} ") {
         accent()
     } else if text.starts_with("--- ") || text.starts_with("+++ ") {
         muted().add_modifier(Modifier::BOLD)
@@ -244,7 +574,6 @@ fn prefix_style(text: &str) -> Style {
 /// Un fragment surligne l'est au CARACTERE : la selection n'est pas la ligne.
 fn line_for(app: &App, row: usize, text: &str) -> Line<'static> {
     let base = prefix_style(text);
-    let chars: Vec<char> = text.chars().collect();
     let Some(sel) = app.selection else {
         return Line::styled(text.to_string(), base);
     };
@@ -256,6 +585,7 @@ fn line_for(app: &App, row: usize, text: &str) -> Line<'static> {
     if row < a.0 || row > b.0 {
         return Line::styled(text.to_string(), base);
     }
+    let chars: Vec<char> = text.chars().collect();
     let start = if row == a.0 { a.1.min(chars.len()) } else { 0 };
     let end = if row == b.0 {
         (b.1 + 1).min(chars.len())

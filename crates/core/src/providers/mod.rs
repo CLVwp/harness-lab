@@ -110,7 +110,7 @@ pub fn create_provider(cfg: &ProviderConfig) -> Box<dyn Provider> {
             Box::new(provider)
         }
         ProviderId::Mock => Box::new(
-            MockProvider::new(vec![MockTurn::text("(mock) provider pret.")]).with_model(model),
+            MockProvider::repeating(MockTurn::text("(mock) provider pret.")).with_model(model),
         ),
     }
 }

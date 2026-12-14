@@ -1,20 +1,39 @@
 //! Test de performance du transcript, et temoin d'identite du rendu.
 //!
 //! ```text
-//! cargo test --release -p harness-tui perf -- --nocapture --test-threads=1
+//! cargo test --release -p harness-tui --bin harness perf -- --nocapture --test-threads=1
 //! ```
 //!
-//! Le mode `release` compte : en debug, le facteur constant masque le sujet.
+//! Le mode `release` compte : en debug, le facteur constant masque le sujet et
+//! un banc qui mesure le mauvais profil rassure a tort.
 //!
 //! Ce fichier repond a deux questions, dans cet ordre :
 //!
-//!  1. **Combien de temps** coute une session qui diffuse ? `repliage_*` mesure
-//!     le chemin reel de la boucle d'evenements : une poussee par rafale de
-//!     texte recu du moteur.
-//!  2. **Le resultat est-il le meme ?** `digest_*` compare l'empreinte des
-//!     lignes repliees et de l'ecran peint a une constante relevee AVANT
-//!     l'optimisation. Un `assert_eq!` sur une constante, c'est la seule facon
-//!     de prouver qu'on a accelere le meme calcul et pas un autre.
+//!  1. **Combien de temps** coute une session qui diffuse ?
+//!     `replier_ne_depend_pas_de_la_longueur_de_la_session` chronometre le
+//!     chemin reel de la boucle d'evenements — une poussee par rafale recue du
+//!     moteur — a 150 puis 300 tours. Une session deux fois plus longue doit
+//!     couter deux fois plus, pas quatre : c'est ce qui distingue un repliage
+//!     qui repart du debut d'un repliage qui continue.
+//!  2. **Le resultat est-il le meme ?** `le_repliage_donne_toujours_les_memes_lignes`,
+//!     `l_ecran_peint_ne_change_pas` et `copier_une_selection_reste_bon_marche`
+//!     comparent l'empreinte des lignes repliees, du texte selectionne et de
+//!     l'ecran peint a des constantes relevees AVANT l'optimisation. Un
+//!     `assert_eq!` sur une constante, c'est la seule facon de prouver qu'on a
+//!     accelere le meme calcul et pas un autre.
+//!
+//! Releve de reference, mesure sur le meme arbre en remettant `push` sur le
+//! repliage complet (les deux lignes de `push` suffisent a rejouer le « avant ») :
+//!
+//! ```text
+//!                  150 tours   300 tours   ratio 300/150
+//! repliage total    500,4 ms    2016,3 ms   4,03   <- l'ancien profil, en n²
+//! repliage de fin     4,7 ms       9,5 ms   2,01
+//! ```
+//!
+//! Un temoin qui ne dit pas d'ou viennent ses constantes vaut zero : c'est
+//! pourquoi le paragraphe ci-dessus et le commentaire des empreintes disent tous
+//! les deux comment elles ont ete relevees.
 
 #[cfg(test)]
 mod tests {
@@ -27,12 +46,15 @@ mod tests {
     use std::hash::{Hash, Hasher};
     use std::time::{Duration, Instant};
 
-    // Empreintes relevees sur le code d'AVANT l'optimisation du repliage (voir
-    // la fin du fichier). A ne pas retoucher SANS raison : elles ont ete
-    // relevees une seconde fois apres le correctif d'indentation de `wrap_line`
-    // (les espaces de tete et les espaces doubles sont desormais conserves, donc
-    // les lignes recoupees changent legitimement). Un changement ici doit
-    // toujours dire pourquoi.
+    // Empreintes relevees sur le code d'AVANT l'optimisation du repliage, et
+    // revalidees depuis en remettant `push` sur le repliage complet : le meme
+    // arbre, la meme comparaison, et trois constantes qui tombent juste. A ne pas
+    // retoucher SANS raison : elles ont aussi ete relevees une seconde fois apres
+    // le correctif d'indentation de `wrap_line` (les espaces de tete et les
+    // espaces doubles sont desormais conserves, donc les lignes recoupees
+    // changent legitimement — la selection passe de 113 a 114 caracteres). Un
+    // changement ici doit toujours dire pourquoi, et ce pourquoi-la est un
+    // changement de comportement assume, pas un artefact de mesure.
     const EMPREINTE_40_TOURS: (usize, u64) = (241, 5_442_392_004_024_668_145);
     const EMPREINTE_VUE: (usize, u64, u64) =
         (9, 10_571_381_268_781_258_215, 15_019_804_456_150_173_326);

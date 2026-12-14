@@ -210,10 +210,9 @@ impl App {
             })
             .filter(|c| !c.is_control())
             .collect();
-        for (offset, c) in clean.iter().enumerate() {
-            self.input.insert(self.cursor + offset, *c);
-        }
-        self.cursor += clean.len();
+        let count = clean.len();
+        self.input.splice(self.cursor..self.cursor, clean);
+        self.cursor += count;
         self.history_pos = None;
         self.refresh_palette();
     }
@@ -282,6 +281,16 @@ impl App {
     /// completion, on ne remonte pas l'historique. `false` = la touche continue
     /// vers l'editeur.
     fn palette_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Enter
+            && self.palette.as_ref().is_some_and(|p| {
+                p.items.is_empty()
+                    || (p.kind == crate::complete::Kind::Slash
+                        && p.accepted() == Some(self.input_string().as_str()))
+            })
+        {
+            self.palette = None;
+            return false;
+        }
         let Some(palette) = self.palette.as_mut() else {
             return false;
         };
@@ -307,7 +316,7 @@ impl App {
     }
 
     /// Ecrit la completion choisie a la place du fragment tape.
-    fn accept_completion(&mut self) {
+    pub fn accept_completion(&mut self) {
         let Some(palette) = self.palette.take() else {
             return;
         };

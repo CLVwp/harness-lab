@@ -17,6 +17,7 @@ pub mod session;
 pub mod tokens;
 pub mod tools;
 pub mod validate;
+pub mod workspace;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, Level, StopReason};
 pub use args::{ParsedArgs, parse_tool_args};

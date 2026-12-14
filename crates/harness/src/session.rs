@@ -423,7 +423,7 @@ fn now_iso() -> String {
 // dans [0, 146096], `doy` dans [0, 365], `mp` dans [0, 11] et le mois dans [1, 12].
 // Aucune de ces valeurs ne peut deborder de la cible.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;

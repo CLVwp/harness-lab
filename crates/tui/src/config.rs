@@ -9,6 +9,7 @@ use harness_core::providers::{ProviderConfig, ProviderId};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct AppConfig {
     pub provider: ProviderConfig,
     pub cwd: PathBuf,

@@ -13,18 +13,16 @@ mod complete;
 mod config;
 mod engine;
 mod perf;
+mod studio;
 mod term;
 mod transcript;
 mod ui;
 
-use app::{Action, App};
-use engine::{Engine, Out};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::terminal::enable_raw_mode;
 use std::io;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 fn main() {
@@ -47,6 +45,13 @@ fn main() {
         println!("{}", cli::HELP);
         return;
     }
+    if let Some(trigger) = cli.trigger {
+        if let Err(e) = studio::headless(cli.cfg, &trigger) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(prompt) = cli.prompt {
         engine::run_once(&cli.cfg, &prompt);
         return;
@@ -62,11 +67,6 @@ fn main() {
 }
 
 fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
-    // La racine de la completion `@` est le `cwd` du harness : un `@` ne peut
-    // proposer que ce que l'agent a le droit de lire.
-    let root = cfg.cwd.clone();
-    let engine = Engine::spawn(cfg);
-
     // Le hook avant tout le reste : une panique en pleine prise du terminal
     // doit deja savoir le rendre.
     term::hook_panic();
@@ -79,120 +79,43 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
     let _guard = term::Guard;
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let size = terminal.size()?;
-    let mut app = App::new(size.width as usize, 1);
-    app.set_root(root);
-    app.push_line(banner());
-    let mut approval: Option<Sender<bool>> = None;
+    let mut studio = studio::Studio::new(cfg);
 
     // On ne repeint que si quelque chose a change : un `draw` par tour de
     // boucle reecrit le curseur 20 fois par seconde pour rien, et c'est
     // exactement ce qui fait clignoter un terminal.
     let mut dirty = true;
 
-    loop {
+    while !studio.quit {
+        dirty |= studio.drain();
         if dirty {
-            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            terminal.draw(|frame| ui::studio(frame, &mut studio))?;
             dirty = false;
         }
-
-        // Le moteur est un thread : on draine sans jamais bloquer le rendu.
-        // Les morceaux de texte sont regroupes en UNE poussee par tour, sinon
-        // on recoupe le transcript a chaque token.
-        let mut text = String::new();
-        let mut quitting = false;
-        while let Some(message) = engine.try_recv() {
-            dirty = true;
-            match message {
-                Out::Text(delta) => text.push_str(&delta),
-                Out::Clear => {
-                    text.clear();
-                    app.clear_conversation();
-                }
-                Out::Line(line) => {
-                    if !text.is_empty() {
-                        app.push_line(&text);
-                        text.clear();
-                    }
-                    app.push_line(&line);
-                }
-                Out::Note(note) => app.set_notice(note),
-                Out::Busy(busy) => app.set_busy(busy),
-                Out::Status(status) => app.status = status,
-                Out::Diff(diff) => app.push_diff(&diff),
-                Out::Approve { question, reply } => {
-                    app.pending = Some(question);
-                    approval = Some(reply);
-                }
-                Out::Exit => quitting = true,
-            }
-        }
-        if !text.is_empty() {
-            app.push_line(&text);
-        }
-        // Une notice qui expire doit partir toute seule : personne n'appuie sur
-        // une touche pour faire disparaitre un message de deux secondes.
-        if app.tick() {
-            dirty = true;
-        }
-        if quitting {
-            break;
-        }
-
-        if !event::poll(Duration::from_millis(30))? {
+        if !event::poll(Duration::from_millis(24))? {
             continue;
         }
         dirty = true;
         match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                let rows = app.viewport.max(1);
-                match app.on_key(key, rows) {
-                    Action::Quit => break,
-                    Action::Interrupt => {
-                        engine.abort();
-                        app.set_busy(false);
-                        app.set_notice("interruption demandee");
-                    }
-                    Action::Submit(line) => engine.send(line),
-                    Action::Approve(accepted) => {
-                        if let Some(reply) = approval.take() {
-                            let _ = reply.send(accepted);
-                        }
-                        app.pending = None;
-                        app.set_notice(if accepted {
-                            "outil autorise"
-                        } else {
-                            "outil refuse"
-                        });
-                    }
-                    Action::Copy(text) => {
-                        clipboard::copy(&text);
-                        let lines = text.lines().count().max(1);
-                        let chars = text.chars().count();
-                        app.set_notice(format!("copie {lines} ligne(s) \u{00B7} {chars} car."));
-                    }
-                    Action::None => {}
+            Event::Key(key) if key.kind != KeyEventKind::Release => studio.key(key),
+            Event::Mouse(mouse) => studio.mouse(mouse),
+            Event::Paste(text) => {
+                if let Some(menu) = &mut studio.menu {
+                    menu.query.push_str(text.trim());
+                    menu.selected = 0;
+                } else {
+                    studio.tabs[studio.active].app.paste(&text);
                 }
             }
-            Event::Mouse(mouse) => {
-                if let Action::Copy(text) = app.on_mouse(mouse) {
-                    clipboard::copy(&text);
-                    let lines = text.lines().count().max(1);
-                    let chars = text.chars().count();
-                    app.set_notice(format!("copie {lines} ligne(s) \u{00B7} {chars} car."));
-                }
-            }
-            Event::Paste(text) => app.paste(&text),
             // Redimensionnement : le transcript se recoupe a la nouvelle largeur
             // (une ligne d'ecran = une ligne de transcript, sinon la selection
             // au caractere redeviendrait fausse). Le `clear` est la pour le
             // terminal, pas pour nous : il garde des cellules de l'ancienne
             // taille et le cadre se retrouve avec des trous.
-            Event::Resize(width, _) => {
-                app.set_width(width as usize);
-                // Les colonnes de la selection pointaient sur l'ancien
-                // recoupage : elles ne veulent plus rien dire.
-                app.selection = None;
+            Event::Resize(_, _) => {
+                for tab in &mut studio.tabs {
+                    tab.app.selection = None;
+                }
                 terminal.clear()?;
             }
             // Retour dans la fenetre (alt-tab, autre bureau, terminal minimise).
@@ -203,18 +126,15 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
         }
     }
 
-    engine.shutdown();
     Ok(())
-}
-
-fn banner() -> &'static str {
-    "harness (Rust) \u{2014} Entree envoie, Ctrl+C interrompt, Ctrl+Q quitte, /help liste les commandes.\n\n"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::App;
     use crate::config::AppConfig;
+    use crate::engine::{Engine, Out};
     use harness::permissions::PermissionMode;
     use harness_core::providers::{ProviderConfig, ProviderId};
     use ratatui::Terminal;
@@ -268,7 +188,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let engine = Engine::spawn(mock_config(dir.join("sessions")));
         let mut app = App::new(60, 10);
-        app.push_line(banner());
 
         engine.send("bonjour");
         let mut text = String::new();
