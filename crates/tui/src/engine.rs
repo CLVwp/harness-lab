@@ -44,6 +44,9 @@ pub enum Out {
     Note(String),
     Busy(bool),
     Status(String),
+    /// Diff d'une modification de fichier, en-tete `--- a/` compris. L'UI le
+    /// replie ; le texte reste intact pour la selection.
+    Diff(String),
     /// Demande d'approbation : l'UI repond `true`/`false` sur `reply`.
     Approve {
         question: String,
@@ -260,13 +263,30 @@ fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
             ok,
             preview,
             ms,
+            content,
             ..
         } => {
             let mark = if ok { '\u{2713}' } else { '\u{2717}' };
-            let flat = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+            // Un outil qui a modifie un fichier joint son diff a son resultat.
+            // On l'envoie comme un BLOC et pas comme une ligne : un diff aplati
+            // perd ses `+`/`-`, donc la seule information qu'il porte.
+            let (message, diff) = match content.find("\n--- a/") {
+                Some(at) => (&content[..at], Some(&content[at + 1..])),
+                None => (content.as_str(), None),
+            };
+            // Le message d'un outil qui a ecrit tient en une ligne ; sinon c'est
+            // la preview qui la tient, comme avant.
+            let flat = if diff.is_some() {
+                short(message, ARGS_PREVIEW)
+            } else {
+                preview.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
             let _ = out.send(Out::Line(format!(
                 "  {mark} {name} \u{00B7} {ms} ms \u{00B7} {flat}\n"
             )));
+            if let Some(diff) = diff {
+                let _ = out.send(Out::Diff(diff.to_string()));
+            }
         }
         AgentEvent::Notice { level, text } => {
             let prefix = match level {
@@ -410,10 +430,14 @@ pub fn status_line(cfg: &AppConfig, agent: &Agent) -> String {
         .policy()
         .lock()
         .map_or(PermissionMode::Default, |policy| policy.mode);
+    // Le budget avec le total : `~1234/30000 tok` dit si on est pres du bord,
+    // `~1234 tok` ne dit rien. C'est la seule information qui aide a decider
+    // d'un /compact avant que la troncature ne s'en charge.
     format!(
-        "{} \u{00B7} {} \u{00B7} ~{tokens} tok",
+        "{} \u{00B7} {} \u{00B7} ~{tokens}/{} tok",
         cfg.label(),
-        mode.as_str()
+        mode.as_str(),
+        cfg.context_budget
     )
 }
 
@@ -541,5 +565,59 @@ mod tests {
         assert_eq!(short("a  b\nc", 40), "a b c");
         assert_eq!(short("abcdefghij", 5), "abcd\u{2026}");
         assert_eq!(short("abcd", 4), "abcd");
+    }
+
+    /// La couture qui compte : un outil qui a ecrit joint son diff a son
+    /// resultat. Sans ce test, un changement de message dans `fs.rs` ferait
+    /// disparaitre le diff de l'ecran en silence — le modele, lui, le verrait
+    /// toujours.
+    #[test]
+    fn un_outil_qui_ecrit_envoie_son_diff_comme_un_bloc() {
+        let (tx, rx) = channel();
+        let content = "modifie src/x.rs (1 remplacement(s))\n--- a/src/x.rs\n\
+                       +++ b/src/x.rs\n@@ -1,1 +1,1 @@\n-vieux\n+neuf";
+        let _ = forward(
+            AgentEvent::ToolResult {
+                id: "1".into(),
+                name: "edit_file".into(),
+                ok: true,
+                preview: "modifie src/x.rs".into(),
+                ms: 3,
+                content: content.into(),
+            },
+            &tx,
+        );
+        let outs: Vec<Out> = rx.try_iter().collect();
+        match (outs.first(), outs.get(1)) {
+            (Some(Out::Line(line)), Some(Out::Diff(diff))) => {
+                assert!(line.contains("edit_file"), "{line}");
+                assert!(diff.starts_with("--- a/src/x.rs"), "{diff}");
+            }
+            _ => panic!("attendu une ligne puis un bloc de diff"),
+        }
+    }
+
+    /// Un outil qui lit ne doit PAS envoyer de diff : le contenu complet d'un
+    /// fichier n'a rien a faire dans un bloc repliable, il noierait l'ecran.
+    #[test]
+    fn un_outil_qui_lit_reste_sur_une_ligne() {
+        let (tx, rx) = channel();
+        let _ = forward(
+            AgentEvent::ToolResult {
+                id: "2".into(),
+                name: "read_file".into(),
+                ok: true,
+                preview: "1| alpha\n2| beta".into(),
+                ms: 1,
+                content: "1| alpha\n2| beta".into(),
+            },
+            &tx,
+        );
+        let outs: Vec<Out> = rx.try_iter().collect();
+        assert_eq!(outs.len(), 1, "une seule ligne, pas de bloc");
+        match &outs[0] {
+            Out::Line(line) => assert!(line.contains("1| alpha 2| beta"), "{line}"),
+            _ => panic!("attendu une ligne"),
+        }
     }
 }

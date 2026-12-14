@@ -152,8 +152,11 @@ impl Tool for WriteFile {
             return ToolResult::err("content doit etre une chaine");
         };
         let shown = display_path(&ctx.cwd, &file);
+        // L'ancien contenu sert deux fois : au no-op, et au diff. Un fichier
+        // absent est un contenu vide — c'est la verite, pas une erreur.
+        let previous = fs::read_to_string(&file).unwrap_or_default();
         // No-op : contenu identique -> zero ecriture disque.
-        if fs::read_to_string(&file).is_ok_and(|current| current == content) {
+        if previous == content {
             return ToolResult::ok(format!(
                 "{shown} inchange (contenu identique, rien d'ecrit sur le disque)"
             ));
@@ -164,7 +167,13 @@ impl Tool for WriteFile {
             return ToolResult::err(format!("repertoire impossible a creer: {e}"));
         }
         match write_atomic(&file, content) {
-            Ok(bytes) => ToolResult::ok(format!("ecrit {shown} ({bytes} octets)")),
+            // Le diff part avec le resultat : c'est ce que le modele relit pour
+            // verifier son ecriture, et ce que la TUI replie a l'ecran. Il ne
+            // vit nulle part ailleurs, donc il n'y a rien a re-deduire plus tard.
+            Ok(bytes) => ToolResult::ok(format!(
+                "ecrit {shown} ({bytes} octets)\n{}",
+                super::diff::unified(&shown, &previous, content, 1, super::diff::CAP)
+            )),
             Err(e) => ToolResult::err(format!("ecriture impossible: {e}")),
         }
     }
@@ -238,10 +247,17 @@ impl Tool for EditFile {
                 "{shown} inchange (remplacement identique, rien d'ecrit sur le disque)"
             ));
         }
+        // Le premier remplacement est forcement le premier `find` : le diff
+        // pointe la bonne ligne dans le fichier, pas la ligne 1 du fragment.
+        let line = current[..current.find(&old).unwrap_or(0)]
+            .matches('\n')
+            .count()
+            + 1;
         match write_atomic(&file, &next) {
             Ok(_) => ToolResult::ok(format!(
-                "modifie {shown} ({} remplacement(s))",
-                if replace_all { occurrences } else { 1 }
+                "modifie {shown} ({} remplacement(s))\n{}",
+                if replace_all { occurrences } else { 1 },
+                super::diff::unified(&shown, &old, &new, line, super::diff::CAP)
             )),
             Err(e) => ToolResult::err(format!("ecriture impossible: {e}")),
         }
@@ -250,7 +266,7 @@ impl Tool for EditFile {
 
 pub struct ListDir;
 
-pub(super) const SKIP_DIRS: &[&str] = &[
+pub const SKIP_DIRS: &[&str] = &[
     "node_modules",
     ".git",
     ".harness",

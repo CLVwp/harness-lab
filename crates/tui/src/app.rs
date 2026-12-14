@@ -3,6 +3,8 @@
 //! que le decodage des octets n'est plus ici : c'est crossterm qui livre des
 //! `KeyEvent`/`MouseEvent` propres, sequences partielles comprises.
 
+use crate::commands;
+use crate::complete::{Completer, Palette};
 use crate::transcript::Transcript;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -51,6 +53,17 @@ pub struct App {
     /// Question d'approbation en attente : tant qu'elle est la, les touches
     /// repondent oui/non au lieu de remplir la ligne de saisie.
     pub pending: Option<String>,
+    /// Completion `/` et `@` : `None` quand la saisie ne ressemble a rien de
+    /// completable, ce qui est le cas normal.
+    pub palette: Option<Palette>,
+    completer: Completer,
+    /// Debut du tour en cours, et duree du precedent. Deux nombres, pas un :
+    /// pendant la generation on veut le temps qui court, apres on veut le total.
+    busy_since: Option<Instant>,
+    pub last_ms: Option<u128>,
+    /// Derniere image d'animation peinte : sans elle, `tick` ne saurait pas
+    /// qu'il faut repeindre pour faire tourner le spinner.
+    spinner_frame: Option<usize>,
 }
 
 impl App {
@@ -68,6 +81,11 @@ impl App {
             selection: None,
             status: String::from("harness"),
             pending: None,
+            palette: None,
+            completer: Completer::new("."),
+            busy_since: None,
+            last_ms: None,
+            spinner_frame: None,
         }
     }
 
@@ -86,13 +104,25 @@ impl App {
     /// et dit s'il faut repeindre. `notice_text` seul ne suffit pas — il cache
     /// le message, mais l'ecran garde le dernier rendu.
     pub fn tick(&mut self) -> bool {
-        match &self.notice {
+        let mut dirty = match &self.notice {
             Some((_, until)) if Instant::now() >= *until => {
                 self.notice = None;
                 true
             }
             _ => false,
+        };
+        // L'animation d'attente n'avance que si on repeint : c'est `tick` qui
+        // decide, parce que c'est la boucle d'evenements qui l'appelle. Sans ce
+        // drapeau, le spinner resterait sur sa premiere image jusqu'a la
+        // prochaine touche — c'est-a-dire jamais pendant qu'on attend.
+        if self.busy {
+            let frame = self.spinner_frame();
+            if self.spinner_frame != Some(frame) {
+                self.spinner_frame = Some(frame);
+                dirty = true;
+            }
         }
+        dirty
     }
 
     /// Fenetre horizontale sur la ligne de saisie : (texte visible, decalage).
@@ -130,6 +160,31 @@ impl App {
         self.transcript.push(text);
     }
 
+    /// Un diff d'outil arrive comme un BLOC, pas comme une ligne : il se replie
+    /// au-dela de six lignes, et son resume dit deja ce qu'il contient
+    /// (`+3 -1`), donc on peut le laisser ferme sans perdre l'essentiel.
+    pub fn push_diff(&mut self, diff: &str) {
+        let path = diff
+            .lines()
+            .next()
+            .unwrap_or("diff")
+            .trim_start_matches("--- a/");
+        let count = |mark: char| {
+            let header = match mark {
+                '+' => "+++",
+                _ => "---",
+            };
+            diff.lines()
+                .filter(|line| line.starts_with(mark) && !line.starts_with(header))
+                .count()
+        };
+        self.transcript.push_fold(
+            format!("diff {path} (+{} \u{2212}{})", count('+'), count('-')),
+            diff,
+        );
+        self.scroll = 0;
+    }
+
     /// Colle du texte dans la ligne de saisie. Une ligne de saisie est UNE
     /// ligne : les retours a la ligne du collage deviennent des espaces, sinon
     /// le cadre part en morceaux.
@@ -150,6 +205,109 @@ impl App {
         }
         self.cursor += clean.len();
         self.history_pos = None;
+        self.refresh_palette();
+    }
+
+    /// Racine de la completion `@`. La vraie racine est le `cwd` du harness :
+    /// un `@` ne doit proposer que ce que l'agent a le droit de lire.
+    pub fn set_root(&mut self, root: std::path::PathBuf) {
+        self.completer = Completer::new(root);
+    }
+
+    /// Le moteur demarre et arrete les tours : c'est lui qui sait, pas l'UI.
+    /// La duree se mesure ici parce que c'est l'ecran qui l'affiche, et qu'un
+    /// aller-retour de plus dans le canal pour un chronometre serait du bruit.
+    pub fn set_busy(&mut self, busy: bool) {
+        if busy == self.busy {
+            return;
+        }
+        self.busy = busy;
+        if busy {
+            self.busy_since = Some(Instant::now());
+        } else {
+            self.last_ms = self
+                .busy_since
+                .take()
+                .map(|start| start.elapsed().as_millis());
+        }
+    }
+
+    /// Image courante de l'animation. Elle ne depend que du temps ecoule : pas
+    /// de compteur a faire avancer, donc pas d'etat a synchroniser.
+    const SPINNER: [char; 10] = [
+        '\u{280B}', '\u{2819}', '\u{2839}', '\u{2838}', '\u{283C}', '\u{2834}', '\u{2826}',
+        '\u{2827}', '\u{2807}', '\u{280F}',
+    ];
+
+    pub fn spinner(&self) -> char {
+        Self::SPINNER[self.spinner_frame() % Self::SPINNER.len()]
+    }
+
+    fn spinner_frame(&self) -> usize {
+        let ms = self
+            .busy_since
+            .map_or(0, |start| start.elapsed().as_millis());
+        usize::try_from(ms / 100).unwrap_or(0)
+    }
+
+    /// Temps affiche dans la barre d'etat : celui du tour en cours, sinon celui
+    /// du dernier. En millisecondes, la mise en forme appartient a l'UI.
+    pub fn elapsed_ms(&self) -> Option<u128> {
+        match self.busy_since {
+            Some(start) => Some(start.elapsed().as_millis()),
+            None => self.last_ms,
+        }
+    }
+
+    /// Recalcule la palette a partir de la saisie. Appelee apres CHAQUE
+    /// modification du texte : la palette est une fonction de (texte, curseur),
+    /// jamais un etat qu'on garde a la main.
+    fn refresh_palette(&mut self) {
+        self.palette = self
+            .completer
+            .update(&self.input, self.cursor, &commands::COMMANDS);
+    }
+
+    /// La palette ouverte mange les touches de navigation : on choisit une
+    /// completion, on ne remonte pas l'historique. `false` = la touche continue
+    /// vers l'editeur.
+    fn palette_key(&mut self, key: KeyEvent) -> bool {
+        let Some(palette) = self.palette.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Up => {
+                palette.up();
+                true
+            }
+            KeyCode::Down => {
+                palette.down();
+                true
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                self.accept_completion();
+                true
+            }
+            KeyCode::Esc => {
+                self.palette = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ecrit la completion choisie a la place du fragment tape.
+    fn accept_completion(&mut self) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        let Some(text) = palette.accepted().map(str::to_string) else {
+            return;
+        };
+        let start = palette.start.min(self.cursor);
+        let width = text.chars().count();
+        self.input.splice(start..self.cursor, text.chars());
+        self.cursor = start + width;
     }
 
     /// Applique une touche. `rows` = hauteur du transcript (taille de page).
@@ -163,6 +321,17 @@ impl App {
                 _ => Action::None,
             };
         }
+        if self.palette_key(key) {
+            return Action::None;
+        }
+        let action = self.edit(key, rows);
+        // Une soumission vide la saisie, une edition la change : dans les deux
+        // cas la palette doit refleter le nouveau texte.
+        self.refresh_palette();
+        action
+    }
+
+    fn edit(&mut self, key: KeyEvent, rows: usize) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -272,6 +441,13 @@ impl App {
                 Action::None
             }
             MouseEventKind::Down(MouseButton::Left) if in_transcript => {
+                // Un clic sur la ligne de resume d'un bloc plie/deroule le
+                // diff ; ailleurs il commence une selection. C'est le meme
+                // geste, c'est la ligne qui decide.
+                if self.transcript.toggle_at(self.view_start() + row) {
+                    self.selection = None;
+                    return Action::None;
+                }
                 let point = (self.view_start() + row, col);
                 self.selection = Some(Selection {
                     from: point,
@@ -485,5 +661,109 @@ mod tests {
         assert!(app.tick(), "l'ecran doit etre repeint quand elle expire");
         assert!(app.notice.is_none());
         assert!(!app.tick(), "une seule fois : le second tour est propre");
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)), 10);
+        }
+    }
+
+    #[test]
+    fn la_palette_slash_complete_au_clavier_sans_envoyer() {
+        let mut app = App::new(40, 10);
+        typed(&mut app, "/mo");
+        assert!(
+            app.palette.is_some(),
+            "la palette s'ouvre des le deuxieme caractere"
+        );
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter), 10),
+            Action::None,
+            "Entree choisit la completion, il n'envoie pas la ligne"
+        );
+        assert_eq!(app.input_string(), "/mode", "le nom complet est ecrit");
+        assert!(
+            app.palette.is_none(),
+            "la palette se referme apres le choix"
+        );
+        // Le tour suivant, Entree envoie pour de vrai.
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter), 10),
+            Action::Submit("/mode".into())
+        );
+    }
+
+    #[test]
+    fn les_fleches_choisissent_dans_la_palette_et_echap_la_ferme() {
+        let mut app = App::new(40, 10);
+        typed(&mut app, "/");
+        let first = app.palette.as_ref().map(|p| p.selected);
+        app.on_key(key(KeyCode::Down), 10);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.selected),
+            first.map(|s| s + 1),
+            "la fleche descend dans la liste"
+        );
+        app.on_key(key(KeyCode::Esc), 10);
+        assert!(app.palette.is_none(), "Echap ferme la palette");
+        assert_eq!(app.input_string(), "/", "et ne touche pas a la saisie");
+    }
+
+    #[test]
+    fn l_arobase_complete_un_fichier_du_projet() {
+        let dir = std::env::temp_dir().join(format!("harness-arobase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier");
+        std::fs::write(dir.join("notes.md"), "").expect("fichier");
+        let mut app = App::new(40, 10);
+        app.set_root(dir.clone());
+        typed(&mut app, "lis @not");
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.items.len()),
+            Some(1),
+            "un seul fichier correspond"
+        );
+        app.on_key(key(KeyCode::Tab), 10);
+        assert_eq!(app.input_string(), "lis @notes.md");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_diff_arrive_replie_et_compte_ses_lignes() {
+        let mut app = App::new(40, 10);
+        // Neuf lignes : au-dela de six, le bloc se replie tout seul.
+        app.push_diff("--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,3 @@\n-v1\n+n1\n-v2\n+n2\n-v3\n+n3");
+        assert!(
+            app.transcript
+                .lines()
+                .iter()
+                .any(|line| line.starts_with("\u{25B8} diff x.rs (+3 \u{2212}3)")),
+            "le resume annonce le solde du diff : {:?}",
+            app.transcript.lines()
+        );
+        assert!(
+            !app.transcript.lines().iter().any(|line| line == "-v1"),
+            "et le corps reste ferme"
+        );
+    }
+
+    #[test]
+    fn un_tour_chronometre_l_attente_et_la_garde() {
+        let mut app = App::new(40, 10);
+        assert!(
+            app.elapsed_ms().is_none(),
+            "rien a afficher avant le premier tour"
+        );
+        app.set_busy(true);
+        assert!(
+            app.elapsed_ms().is_some(),
+            "pendant le tour, le temps court"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        app.set_busy(false);
+        let ms = app.elapsed_ms().expect("le total reste sous les yeux");
+        assert!(ms >= 20, "la duree mesures: {ms} ms");
+        assert!(!app.busy);
     }
 }

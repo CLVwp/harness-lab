@@ -9,8 +9,10 @@ mod app;
 mod cli;
 mod clipboard;
 mod commands;
+mod complete;
 mod config;
 mod engine;
+mod perf;
 mod term;
 mod transcript;
 mod ui;
@@ -60,6 +62,9 @@ fn main() {
 }
 
 fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
+    // La racine de la completion `@` est le `cwd` du harness : un `@` ne peut
+    // proposer que ce que l'agent a le droit de lire.
+    let root = cfg.cwd.clone();
     let engine = Engine::spawn(cfg);
 
     // Le hook avant tout le reste : une panique en pleine prise du terminal
@@ -76,6 +81,7 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let size = terminal.size()?;
     let mut app = App::new(size.width as usize, 1);
+    app.set_root(root);
     app.push_line(banner());
     let mut approval: Option<Sender<bool>> = None;
 
@@ -107,8 +113,9 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
                     app.push_line(&line);
                 }
                 Out::Note(note) => app.set_notice(note),
-                Out::Busy(busy) => app.busy = busy,
+                Out::Busy(busy) => app.set_busy(busy),
                 Out::Status(status) => app.status = status,
+                Out::Diff(diff) => app.push_diff(&diff),
                 Out::Approve { question, reply } => {
                     app.pending = Some(question);
                     approval = Some(reply);
@@ -139,7 +146,7 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
                     Action::Quit => break,
                     Action::Interrupt => {
                         engine.abort();
-                        app.busy = false;
+                        app.set_busy(false);
                         app.set_notice("interruption demandee");
                     }
                     Action::Submit(line) => engine.send(line),

@@ -56,29 +56,33 @@ pub fn dispatch(
     }
 }
 
+/// La table des commandes. Une seule, pour deux lecteurs : `/help` la liste, la
+/// palette `/` la complete. Deux tables divergeraient au premier ajout — et
+/// c'est exactement comme ca qu'une commande devient invisible.
+pub const COMMANDS: [(&str, &str); 12] = [
+    ("/help", "liste les commandes disponibles"),
+    (
+        "/mode [m]",
+        "permissions : read-only | default | accept | auto",
+    ),
+    ("/tools", "outils et permissions effectives"),
+    ("/context", "etat du contexte, du budget, de la session"),
+    ("/compact", "resume les vieux tours via le modele"),
+    ("/clear", "vide la conversation (garde le prompt systeme)"),
+    ("/sessions", "liste les sessions sur disque"),
+    ("/resume <id>", "reprend une session a chaud"),
+    (
+        "/bash",
+        "commandes bash de la session (code, duree, taille)",
+    ),
+    ("/io", "compteur d'ecritures disque"),
+    ("/ssd", "sante du disque (SMART)"),
+    ("/exit", "quitter"),
+];
+
 fn help() -> String {
-    let entries: [(&str, &str); 12] = [
-        ("/help", "liste les commandes disponibles"),
-        (
-            "/mode [m]",
-            "permissions : read-only | default | accept | auto",
-        ),
-        ("/tools", "outils et permissions effectives"),
-        ("/context", "etat du contexte, du budget, de la session"),
-        ("/compact", "resume les vieux tours via le modele"),
-        ("/clear", "vide la conversation (garde le prompt systeme)"),
-        ("/sessions", "liste les sessions sur disque"),
-        ("/resume <id>", "reprend une session a chaud"),
-        (
-            "/bash",
-            "commandes bash de la session (code, duree, taille)",
-        ),
-        ("/io", "compteur d'ecritures disque"),
-        ("/ssd", "sante du disque (SMART)"),
-        ("/exit", "quitter"),
-    ];
     let mut out = String::from("Commandes:\n");
-    for (name, description) in entries {
+    for (name, description) in COMMANDS {
         let _ = writeln!(out, "  {name:<12} {description}");
     }
     out.push_str("\nRaccourcis: Entree = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = defiler.\n");

@@ -4,6 +4,13 @@
 //! lignes recoupees, une ligne d'ecran = un index, donc une selection souris
 //! (ligne, colonne) devient une simple soustraction. C'est exactement ce qui
 //! manquait cote TS quand la selection tombait sur des lignes logiques.
+//!
+//! Le recoupage est INCREMENTAL, et ca compte : le moteur pousse du texte a
+//! chaque rafale recue, donc une poussee est un chemin chaud. Une ligne brute se
+//! replie independamment des autres, mais seule la derniere peut encore grandir :
+//! on ne replie donc qu'elle et les lignes qui arrivent, jamais le debut deja
+//! replie. Tout replier a chaque poussee faisait grandir le cout d'une poussee
+//! avec la longueur de la session — 500 ms pour 150 tours, 2 s pour 300.
 
 /// Largeur d'affichage d'un caractere. Approximation volontaire : les
 /// caracteres larges (CJK, emoji) comptent pour 2, le reste pour 1.
@@ -16,10 +23,48 @@ fn char_width(c: char) -> usize {
     if wide { 2 } else { 1 }
 }
 
+/// Au-dela de six lignes, un bloc arrive replie : c'est la taille ou il
+/// commence a noyer la reponse qu'on est en train de lire.
+const FOLD_AUTO: usize = 6;
+
+/// Un bloc repliable : `from..to` sont des lignes BRUTES, pas des lignes
+/// d'ecran. Le corps reste dans `raw` — replier ne detruit rien, ca decide
+/// seulement ce que `rewrap` peint.
+#[derive(Debug)]
+pub struct Fold {
+    from: usize,
+    to: usize,
+    title: String,
+    open: bool,
+}
+
+impl Fold {
+    /// La ligne de resume, cliquable dans les deux sens. La fleche suit l'etat :
+    /// c'est le seul retour visuel dont dispose la souris.
+    fn summary(&self) -> String {
+        let arrow = if self.open { '\u{25BE}' } else { '\u{25B8}' };
+        format!(
+            "{arrow} {} \u{00B7} {} ligne(s)",
+            self.title,
+            self.to - self.from
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     raw: Vec<String>,
     wrapped: Vec<String>,
+    /// `starts[i]` = index, dans `wrapped`, de la premiere ligne d'ecran de la
+    /// ligne brute `i`. C'est le seul etat supplementaire dont on a besoin pour
+    /// ne replier que la fin : une ligne brute se replie toute seule, donc les
+    /// lignes precedentes n'ont pas a etre retouchees.
+    starts: Vec<usize>,
+    /// Une entree par ligne d'ecran : l'id de la fold dont c'est la ligne de
+    /// resume, sinon `None`. C'est ce qui permet au clic de tomber juste sans
+    /// remonter du ecran vers le transcript a la main.
+    fold_row: Vec<Option<usize>>,
+    folds: Vec<Fold>,
     width: usize,
 }
 
@@ -27,7 +72,10 @@ impl Transcript {
     pub fn new(width: usize) -> Self {
         let mut t = Self {
             raw: vec![String::new()],
-            wrapped: vec![String::new()],
+            wrapped: Vec::new(),
+            starts: vec![0],
+            fold_row: Vec::new(),
+            folds: Vec::new(),
             width: width.max(1),
         };
         t.rewrap();
@@ -46,22 +94,20 @@ impl Transcript {
             .map(|c| if c == '\t' { ' ' } else { c })
             .filter(|c| *c == '\n' || !c.is_control())
             .collect();
-        let text = clean.as_str();
-        let mut start = 0usize;
-        for (i, c) in text.char_indices() {
-            if c == '\n' {
-                let tail = &text[start..i];
-                if let Some(last) = self.raw.last_mut() {
-                    last.push_str(tail);
-                }
-                self.raw.push(String::new());
-                start = i + 1;
-            }
+        // Seule la ligne en cours change : on la garde pour ne replier qu'elle
+        // et les lignes qui arrivent. Replier tout l'historique ici coutait
+        // O(lignes du transcript) par poussee, et le moteur pousse a chaque
+        // rafale de texte : le total etait en n², la frappe ralentissait au fil
+        // de la session.
+        let first = self.raw.len().saturating_sub(1);
+        let mut parts = clean.split('\n');
+        if let Some(head) = parts.next()
+            && let Some(last) = self.raw.last_mut()
+        {
+            last.push_str(head);
         }
-        if let (Some(tail), Some(last)) = (text.get(start..), self.raw.last_mut()) {
-            last.push_str(tail);
-        }
-        self.rewrap();
+        self.raw.extend(parts.map(str::to_string));
+        self.rewrap_from(first);
     }
 
     pub fn set_width(&mut self, width: usize) {
@@ -71,6 +117,48 @@ impl Transcript {
         }
         self.width = width;
         self.rewrap();
+    }
+
+    /// Ajoute un bloc repliable : un titre, puis un corps qui ne s'affiche
+    /// qu'une fois le bloc ouvert. Un bloc court (six lignes ou moins) s'ouvre
+    /// tout seul : replier trois lignes cache plus qu'il n'economise.
+    pub fn push_fold(&mut self, title: impl Into<String>, body: &str) {
+        // Un bloc ne se colle jamais a la fin du paragraphe precedent : sans
+        // ligne vide, le resume du diff arriverait au milieu d'une phrase.
+        if self.raw.last().is_some_and(|line| !line.is_empty()) {
+            self.raw.push(String::new());
+        }
+        let from = self.raw.len() - 1;
+        self.push(body);
+        // Le bloc doit se refermer sur une ligne vide. `push` ecrit toujours
+        // dans la DERNIERE ligne brute : si elle appartient au bloc, le texte
+        // qui suit la modification atterrit dans le diff.
+        if !self.raw.last().is_some_and(String::is_empty) {
+            self.raw.push(String::new());
+        }
+        let to = self.raw.len() - 1;
+        if to > from {
+            self.folds.push(Fold {
+                from,
+                to,
+                title: title.into(),
+                open: to - from <= FOLD_AUTO,
+            });
+        }
+        self.rewrap();
+    }
+
+    /// Clic sur une ligne de resume : ouvre ou ferme le bloc. `true` si une
+    /// ligne de resume etait bien la.
+    pub fn toggle_at(&mut self, row: usize) -> bool {
+        let Some(id) = self.fold_row.get(row).copied().flatten() else {
+            return false;
+        };
+        if let Some(fold) = self.folds.get_mut(id) {
+            fold.open = !fold.open;
+        }
+        self.rewrap();
+        true
     }
 
     pub fn lines(&self) -> &[String] {
@@ -105,12 +193,52 @@ impl Transcript {
         out.join("\n").trim_end().to_string()
     }
 
+    /// Recoupe tout : seule une nouvelle largeur l'exige.
     fn rewrap(&mut self) {
-        let mut wrapped = Vec::with_capacity(self.raw.len());
-        for line in &self.raw {
-            wrap_line(line, self.width, &mut wrapped);
+        self.rewrap_from(0);
+    }
+
+    /// Replie les lignes brutes a partir de `from`, en laissant intact le debut
+    /// deja replie. `from` doit etre l'indice de la premiere ligne brute dont le
+    /// contenu a change — jamais au-dela.
+    fn rewrap_from(&mut self, from: usize) {
+        let keep = self.starts.get(from).copied().unwrap_or(0);
+        self.wrapped.truncate(keep);
+        self.fold_row.truncate(keep);
+        self.starts.truncate(from);
+        // Un bloc replie tient en UNE ligne d'ecran : `starts` doit quand meme
+        // garder une entree par ligne brute, sinon les indices glissent et le
+        // recoupage incremental repart de travers.
+        let mut next_fold = self.folds.partition_point(|fold| fold.to <= from);
+        let mut row = from;
+        while row < self.raw.len() {
+            let fold = self
+                .folds
+                .get(next_fold)
+                .filter(|fold| fold.from == row)
+                .map(|fold| (next_fold, fold.summary(), fold.to, fold.open));
+            if let Some((id, summary, to, open)) = fold {
+                let anchor = self.wrapped.len();
+                self.wrapped.push(summary);
+                self.fold_row.push(Some(id));
+                for raw in row..to.min(self.raw.len()) {
+                    if open {
+                        self.starts.push(self.wrapped.len());
+                        wrap_line(&self.raw[raw], self.width, &mut self.wrapped);
+                        self.fold_row.resize(self.wrapped.len(), None);
+                    } else {
+                        self.starts.push(anchor);
+                    }
+                }
+                row = to;
+                next_fold += 1;
+                continue;
+            }
+            self.starts.push(self.wrapped.len());
+            wrap_line(&self.raw[row], self.width, &mut self.wrapped);
+            self.fold_row.resize(self.wrapped.len(), None);
+            row += 1;
         }
-        self.wrapped = wrapped;
     }
 }
 
@@ -122,24 +250,48 @@ fn wrap_line(text: &str, width: usize, out: &mut Vec<String>) {
     }
     let mut current = String::new();
     let mut used = 0usize;
-    let mut pending_space = false;
+    // Les espaces en attente, tels qu'ils sont ecrits. On les GARDE au lieu de
+    // les reduire a un seul : le transcript porte du code, des diffs et des
+    // sorties d'outil alignees, et c'est ce texte-la qu'on selectionne et
+    // colle. Une indentation aplatie sort fausse du presse-papiers.
+    let mut gap = String::new();
+    let mut first = true;
 
     for word in text.split(' ') {
         if word.is_empty() {
-            pending_space = !current.is_empty();
+            gap.push(' ');
             continue;
+        }
+        // Le separateur consomme par `split` est UN espace : il appartient au
+        // mot qui suit, comme les espaces des morceaux vides deja accumules.
+        if !first {
+            gap.push(' ');
         }
         let word: Vec<char> = word.chars().collect();
         let word_width: usize = word.iter().map(|c| char_width(*c)).sum();
-        let space = usize::from(pending_space && used > 0);
+        // L'indentation de tete est gardee ; un repli, lui, perd les espaces
+        // qui l'ont cause — sinon la ligne suivante commencerait par le blanc
+        // du mot precedent.
+        let mut space = if first || used > 0 {
+            gap.chars().count()
+        } else {
+            0
+        };
         if used > 0 && used + space + word_width > width {
             out.push(std::mem::take(&mut current));
             used = 0;
+            space = 0;
+        } else if used == 0 && space + word_width > width {
+            // L'indentation ne tient pas dans la ligne : elle cede avant le mot,
+            // sinon un fichier indente de 40 colonnes sortirait blanc.
+            space = 0;
         }
-        if used > 0 {
-            current.push(' ');
-            used += 1;
+        if space > 0 {
+            current.push_str(&gap);
+            used += space;
         }
+        first = false;
+        gap.clear();
         let mut i = 0;
         while i < word.len() {
             let mut take = 0;
@@ -162,7 +314,6 @@ fn wrap_line(text: &str, width: usize, out: &mut Vec<String>) {
                 used = 0;
             }
         }
-        pending_space = true;
     }
     out.push(current);
 }
@@ -176,6 +327,40 @@ mod tests {
         let mut t = Transcript::new(11);
         t.push("alpha beta gamma\nabcdefghijklm");
         assert_eq!(t.lines(), ["alpha beta", "gamma", "abcdefghijk", "lm"]);
+    }
+
+    /// Le contrat du repliage incremental : arriver en morceaux doit donner
+    /// exactement le meme texte qu'arriver d'un coup. C'est ce qui autorise a ne
+    /// replier que la fin (`rewrap_from`) sans toucher au debut.
+    #[test]
+    fn arriver_en_morceaux_donne_le_meme_texte_qu_arriver_d_un_coup() {
+        let texte = "un tour de parole assez long pour tenir sur plusieurs lignes \
+                     avec des 日本語 et un mot-extremement-long-qui-depasse-la-largeur\n\
+                     puis une seconde ligne, assez courte\n\net une apres la ligne vide";
+        let d_un_coup = {
+            let mut t = Transcript::new(24);
+            t.push(texte);
+            t
+        };
+        // Coupe n'importe ou, y compris au milieu d'un caractere large et sur
+        // les sauts de ligne : c'est ce que fait le moteur quand il diffuse.
+        let en_morceaux = {
+            let mut t = Transcript::new(24);
+            let mut start = 0;
+            for (i, _) in texte.char_indices().filter(|(i, _)| i % 7 == 0).skip(1) {
+                t.push(&texte[start..i]);
+                start = i;
+            }
+            t.push(&texte[start..]);
+            t
+        };
+        assert_eq!(en_morceaux.lines(), d_un_coup.lines());
+        assert_eq!(en_morceaux.len(), d_un_coup.len());
+        // Et le recoupage reste le meme apres un redimensionnement, qui lui
+        // replie tout.
+        let mut redimensionne = en_morceaux;
+        redimensionne.set_width(24);
+        assert_eq!(redimensionne.lines(), d_un_coup.lines());
     }
 
     #[test]
@@ -197,9 +382,34 @@ mod tests {
         t.push("progres 10%\rprogres 90%\u{7}\n\tfin\u{1b}[31m rouge");
         assert_eq!(
             t.lines(),
-            ["progres 10%progres 90%", "fin[31m rouge"],
-            "retour chariot, cloche et ESC jetes ; tabulation posee en colonne"
+            ["progres 10%progres 90%", " fin[31m rouge"],
+            "retour chariot, cloche et ESC jetes ; tabulation posee en UNE colonne, et gardee"
         );
+    }
+
+    #[test]
+    fn l_indentation_survit_parce_qu_elle_part_au_presse_papiers() {
+        let mut t = Transcript::new(40);
+        t.push(
+            "    fn main() {
+        let x = 1;  // deux espaces
+  a  b",
+        );
+        assert_eq!(
+            t.lines(),
+            [
+                "    fn main() {",
+                "        let x = 1;  // deux espaces",
+                "  a  b"
+            ],
+            "l'indentation et les espaces doubles sont gardes tels quels"
+        );
+        // Et la selection rend exactement ce qui est peint.
+        assert_eq!(t.slice((1, 0), (1, 15)), "        let x =");
+        // Un repli coupe au mot et ne garde pas les espaces du mot precedent.
+        let mut court = Transcript::new(10);
+        court.push("ab   cdefghij");
+        assert_eq!(court.lines(), ["ab", "cdefghij"]);
     }
 
     #[test]
@@ -212,6 +422,73 @@ mod tests {
         assert_eq!(
             t.lines().join(" ").replace("  ", " ").trim(),
             "une phrase assez longue pour tenir sur une ligne puis deux"
+        );
+    }
+
+    const DIFF: &str = "--- a/src/x.rs
++++ b/src/x.rs
+@@ -1,1 +1,1 @@
+-vieux
++neuf
+-autre
++autre2";
+
+    #[test]
+    fn un_bloc_long_arrive_replie_et_le_clic_l_ouvre() {
+        let mut t = Transcript::new(40);
+        t.push("avant\n");
+        t.push_fold("diff src/x.rs", DIFF);
+        assert!(
+            t.lines()
+                .iter()
+                .any(|l| l == "\u{25B8} diff src/x.rs \u{00B7} 7 ligne(s)"),
+            "le resume annonce la taille : {:?}",
+            t.lines()
+        );
+        assert!(
+            !t.lines().iter().any(|l| l == "-vieux"),
+            "ferme, le corps n'est pas peint"
+        );
+
+        let row = t
+            .lines()
+            .iter()
+            .position(|l| l.starts_with('\u{25B8}'))
+            .expect("ligne de resume");
+        assert!(t.toggle_at(row), "le clic tombe sur le resume");
+        assert!(
+            t.lines().iter().any(|l| l == "-vieux"),
+            "ouvert, le corps est la : {:?}",
+            t.lines()
+        );
+        let row = t
+            .lines()
+            .iter()
+            .position(|l| l.starts_with('\u{25BE}'))
+            .expect("ligne de resume ouverte");
+        assert!(t.toggle_at(row));
+        assert!(!t.lines().iter().any(|l| l == "-vieux"), "referme");
+        // Un clic hors resume ne fait rien : la selection doit rester possible.
+        assert!(!t.toggle_at(0));
+    }
+
+    #[test]
+    fn un_petit_bloc_s_affiche_ouvert_et_le_reste_suit() {
+        let mut t = Transcript::new(40);
+        t.push_fold("court", "--- a/x\n+++ b/x");
+        assert!(
+            t.lines().iter().any(|l| l == "+++ b/x"),
+            "deux lignes ne meritent pas d'etre cachees"
+        );
+        // Le texte pousse APRES un bloc ne rentre pas dedans : le bloc est clos.
+        t.push("apres\n");
+        assert!(t.lines().iter().any(|l| l == "apres"));
+        t.set_width(10);
+        assert!(
+            t.lines()
+                .iter()
+                .any(|l| l == "apr\u{00E8}s" || l == "apres"),
+            "le recoupage a la nouvelle largeur respecte le bloc"
         );
     }
 }

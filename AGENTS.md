@@ -64,3 +64,14 @@ test associé n'est pas terminée.
 - Après un retour de focus (`Event::FocusGained`) ou un redimensionnement, on
   appelle `terminal.clear()` : le cache de ratatui croit savoir ce qui est à
   l'écran, et c'est faux.
+- Un diff de modification naît dans l'outil (`tools/diff.rs`), pas dans la TUI :
+  `write_file` et `edit_file` le joignent à leur résultat, `engine.rs` le
+  reconnaît à son en-tête `--- a/` et l'envoie comme un bloc. Un diff aplati en
+  une ligne perd ses `+`/`-`, donc sa seule information.
+- `wrap_line` garde les espaces de tête et les espaces doubles : c'est ce texte
+  qui part au presse-papiers. Une indentation aplatie à l'affichage sort fausse
+  du collage. Replier coupe au mot et perd le blanc du mot précédent, c'est tout.
+- Un bloc replié occupe UNE ligne d'écran mais garde une entrée `starts` par
+  ligne brute : sans ça le recoupage incrémental repart de travers. Et `push`
+  écrit toujours dans la dernière ligne brute, donc un bloc doit se refermer sur
+  une ligne vide, sinon la suite du flux atterrit dans le diff.

@@ -3,6 +3,7 @@
 //! nom, et le refus des doublons (deux outils du meme nom = dispatch imprevisible).
 
 pub mod bash;
+pub mod diff;
 pub mod fs;
 pub mod search;
 pub mod types;
