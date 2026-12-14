@@ -93,7 +93,7 @@ utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ou
 | F6 ou `/workflow` | Enchaînements de prompts |
 | F7 ou `/hook` | Réactions aux événements |
 | F8 ou `/bot` | Exécution, suspension et activation des bots |
-| F9 ou `/settings` | Permissions, modèle, limites de contexte, d'étapes et de sortie des outils |
+| F9 ou `/settings` | Thème, permissions, modèle, limites de contexte, d'étapes et de sortie des outils |
 | F10 ou `/providers` | Choisir le fournisseur et ouvrir une session |
 | F11 ou `/skill` | Créer, modifier ou lancer des instructions réutilisables |
 | F12 ou `/subagent` | Déléguer une mission et naviguer entre parent et enfants |
@@ -107,11 +107,27 @@ Les autres réglages ouvrent un nouvel onglet : `/settings steps 12`,
 `/settings budget 24000`, `/settings output 10000` (caractères par outil).
 Ils s'appliquent à cette session et à celles créées depuis celle-ci.
 
-**Ctrl+N** crée une session ; **Alt+←/→** change d'onglet dans le projet ; **Alt+W** ferme
+**F9 → Thème** ou `/theme` ouvre un aperçu en direct. Parcourez les dix palettes
+avec ↑/↓ ou la souris. Entrée conserve le choix dans `workspace.json` pour tous
+les projets ; Échap rétablit le thème précédent. Les thèmes sombres sont Menthe,
+Minuit, Prune, Braise, Forêt, Carbone et Lagune ; les clairs, Papier, Glacier et Rose.
+
+**Ctrl+N** ouvre un brouillon ; **Alt+←/→** change d'onglet dans le projet ; **Alt+W** ferme
 l'onglet courant quand son moteur est au repos. Les autres sessions
 continuent pendant la navigation. Chaque onglet conserve sa saisie, sa sélection
-et ses approbations. `?` signale une approbation en attente. Ctrl+C interrompt
-le tour actif, Ctrl+Q quitte le studio.
+et ses approbations. `?` signale une approbation en attente. **Ctrl+C** efface
+la saisie ou, si elle est vide, interrompt le tour actif. **Ctrl+Q** quitte le studio.
+`@` ouvre la complétion des fichiers du projet, y compris avec AltGr.
+
+La conversation n'est enregistrée qu'au premier message envoyé au modèle.
+Dans **F3**, cliquez sur **Archiver** (`Ctrl+A`) pour déplacer une conversation
+dans le sous-dossier `archive` des sessions. **Archives** ou `/archives` permet
+de la restaurer. Le bouton **×** (`Ctrl+D`) demande confirmation avant la
+suppression définitive. Fermez d'abord les sous-agents et terminez les tours en cours.
+
+Les résultats `read_file` arrivent repliés, même à la reprise d'une session.
+Cliquez sur le titre `▸` pour afficher le contenu, puis sur `▾` pour le replier.
+**Ctrl+O** bascule le dernier bloc visible, lecture ou diff.
 
 Dans les listes F4 à F8 et F11, **Ctrl+E** prépare une modification et **Ctrl+D**
 prépare le retrait de l'élément sélectionné. Relire la commande et valider avec

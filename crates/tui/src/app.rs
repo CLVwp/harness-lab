@@ -362,16 +362,28 @@ impl App {
     }
 
     fn edit(&mut self, key: KeyEvent, rows: usize) -> Action {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if self.busy {
+                if !self.input.is_empty() {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.history_pos = None;
+                    Action::None
+                } else if self.busy {
                     Action::Interrupt
                 } else {
-                    Action::Quit
+                    Action::None
                 }
             }
             KeyCode::Char('q') if ctrl => Action::Quit,
+            KeyCode::Char('o') if ctrl => {
+                if let Some(row) = self.transcript.last_fold(self.view_start(), self.viewport) {
+                    self.toggle_block(row);
+                }
+                Action::None
+            }
             KeyCode::Char('u') if ctrl => {
                 self.input.drain(..self.cursor);
                 self.cursor = 0;
@@ -386,7 +398,7 @@ impl App {
                 self.cursor = cut;
                 Action::None
             }
-            KeyCode::Char(c) if !ctrl => {
+            KeyCode::Char(c) if !ctrl || c == '@' => {
                 self.input.insert(self.cursor, c);
                 self.cursor += 1;
                 self.history_pos = None;
@@ -458,6 +470,16 @@ impl App {
         }
     }
 
+    fn toggle_block(&mut self, row: usize) -> bool {
+        let start = self.view_start();
+        if !self.transcript.toggle_at(row) {
+            return false;
+        }
+        self.selection = None;
+        self.scroll = self.max_scroll().saturating_sub(start);
+        true
+    }
+
     pub fn on_mouse(&mut self, mouse: MouseEvent) -> Action {
         let (col, row) = (mouse.column as usize, mouse.row as usize);
         let in_transcript = row < self.viewport;
@@ -476,8 +498,8 @@ impl App {
                 // Un clic sur la ligne de resume d'un bloc plie/deroule le
                 // diff ; ailleurs il commence une selection. C'est le meme
                 // geste, c'est la ligne qui decide.
-                if self.transcript.toggle_at(self.view_start() + row) {
-                    self.selection = None;
+                let start = self.view_start();
+                if self.toggle_block(start + row) {
                     return Action::None;
                 }
                 let point = (self.view_start() + row, col);
@@ -563,6 +585,30 @@ mod tests {
         let mut app = App::new(40, 10);
         app.push_line("alpha beta gamma\nseconde ligne ici");
         app
+    }
+
+    #[test]
+    fn folded_reads_keep_their_header_visible_and_preserve_the_stream() {
+        let mut a = App::new(50, 4);
+        a.push_line("avant");
+        a.transcript
+            .push_read("read_file · a.rs".into(), "une ligne");
+        a.transcript
+            .push_read("read_file · b.rs".into(), "1\n2\n3\n4\n5\n6\n7");
+        a.push_line("après");
+        let folded = a.transcript.lines().to_vec();
+        assert_eq!(folded.len(), 4);
+        assert!(folded[1].starts_with('▸') && folded[2].starts_with('▸'));
+        a.on_key(ctrl('o'), 4);
+        assert_eq!(a.view_start(), 0);
+        assert_eq!(a.transcript.lines()[3], "1");
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.transcript.lines(), folded);
     }
 
     #[test]

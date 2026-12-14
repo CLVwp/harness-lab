@@ -66,7 +66,9 @@ pub fn dispatch(
 /// La table des commandes. Une seule, pour deux lecteurs : `/help` la liste, la
 /// palette `/` la complete. Deux tables divergeraient au premier ajout — et
 /// c'est exactement comme ca qu'une commande devient invisible.
-pub const COMMANDS: [(&str, &str); 28] = [
+pub const COMMANDS: [(&str, &str); 30] = [
+    ("/theme [nom]", "prévisualiser et choisir un thème"),
+    ("/archives", "restaurer ou supprimer une session archivée"),
     ("/sidebar", "plier ou déplier la colonne · Ctrl+B"),
     ("/steps", "étapes de la session · Alt+↑/↓"),
     ("/help", "liste les commandes disponibles"),
@@ -124,7 +126,8 @@ fn help() -> String {
         /subagent Analyse les tests · F12 : parent et sous-agents\n\
         /providers openai · /settings steps 12 · Maj+Tab : changer de mode\n\
         Événements : open, submit, done, error, clear, tool:nom, artifact:nom, workflow:nom, action:nom\n\
-        Entrée = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = défiler.\n");
+        F3 : Ctrl+A archiver, Ctrl+D supprimer · /archives restaurer · Ctrl+O plier/déplier\n\
+        Entrée = envoyer, Ctrl+C = vider la saisie ou interrompre, Ctrl+Q = quitter.\n");
     out.push_str("Souris: glisser sur le transcript selectionne AU CARACTERE et copie (OSC52).");
     out
 }

@@ -15,6 +15,7 @@ mod engine;
 mod perf;
 mod studio;
 mod term;
+mod theme;
 mod transcript;
 mod ui;
 

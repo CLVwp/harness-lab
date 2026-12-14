@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
+    pub theme: String,
     pub projects: BTreeMap<String, PathBuf>,
     pub global: BTreeMap<String, String>,
     pub local: BTreeMap<PathBuf, Project>,
@@ -157,6 +158,10 @@ impl Workspace {
     }
 
     fn edit(&mut self, root: &Path, command: &str, args: &str) -> Result<(), String> {
+        if command == "/theme" {
+            args.clone_into(&mut self.theme);
+            return Ok(());
+        }
         let (op, rest) = split(args);
         let (key, value) = split(rest);
         let global = command == "/artifact" && key.starts_with("global:");

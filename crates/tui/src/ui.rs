@@ -8,34 +8,16 @@
 use crate::app::App;
 use crate::complete::Kind;
 use crate::studio::{PAGES, Studio};
+use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
-const BG: Color = Color::Rgb(16, 20, 26);
-const PANEL: Color = Color::Rgb(23, 29, 37);
-const FIELD: Color = Color::Rgb(31, 39, 49);
-const INK: Color = Color::Rgb(226, 232, 240);
-const ACCENT: Color = Color::Rgb(111, 221, 193);
-const MUTED: Color = Color::Rgb(151, 166, 185);
-const ADDED: Color = Color::Rgb(120, 200, 120);
-const REMOVED: Color = Color::Rgb(230, 120, 120);
-const HUNK: Color = Color::Rgb(120, 170, 220);
-const SELECTED: Color = Color::Rgb(33, 65, 66);
-
-fn accent() -> Style {
-    Style::default().fg(ACCENT)
-}
-
-fn muted() -> Style {
-    Style::default().fg(MUTED)
-}
-
-fn paint(frame: &mut Frame, area: Rect, bg: Color) {
+fn paint(frame: &mut Frame, area: Rect, bg: Color, theme: &Theme) {
     frame.render_widget(
-        Block::default().style(Style::default().bg(bg).fg(INK)),
+        Block::default().style(Style::default().bg(bg).fg(theme.ink)),
         area,
     );
 }
@@ -58,15 +40,18 @@ fn inset(mut area: Rect, x: u16, y: u16) -> Rect {
 }
 
 fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
-    paint(frame, rail, PANEL);
+    let theme = state.theme();
+    paint(frame, rail, theme.panel, theme);
     let side = inset(rail, 1, 1);
     let height = side.height;
     let tabs = state.project_tabs();
-    let tools = height - 10;
-    frame.render_widget(Line::styled(" OUTILS", muted()), row(side, tools));
+    let tools = height - 11;
+    let gap = u16::from(height >= 19);
+    let tree_start = 3 + 2 * gap;
+    frame.render_widget(Line::styled(" OUTILS", theme.muted), row(side, tools));
     frame.render_widget(
-        Line::styled(" CONFIGURATION", muted()),
-        row(side, height - 3),
+        Line::styled(" CONFIGURATION", theme.muted),
+        row(side, height - 4),
     );
     let mut link = |y: u16, label: String, hint: &str, cmd: &str, style: Style| {
         let r = row(side, y);
@@ -76,7 +61,7 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
             Paragraph::new(clip(label, left.width as usize)).style(style),
             left,
         );
-        frame.render_widget(Line::styled(format!("{hint:>6}"), muted()), right);
+        frame.render_widget(Line::styled(format!("{hint:>6}"), theme.muted), right);
         state.hits.push((r, cmd.into()));
     };
     link(
@@ -84,25 +69,25 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
         format!(" ◈ {project}"),
         "F4 ▾",
         "/project",
-        accent().add_modifier(Modifier::BOLD),
+        theme.accent.add_modifier(Modifier::BOLD),
     );
     link(
-        1,
+        1 + gap,
         " + Nouvelle session".into(),
         "Ctrl N",
         "/new",
-        Style::default().fg(INK),
+        Style::default().fg(theme.ink),
     );
     let count = tabs
         .iter()
         .filter(|&&i| state.tabs[i].parent.is_none())
         .count();
     link(
-        2,
+        tree_start - 1,
         format!(" SESSIONS · {count}"),
         "F3 ›",
         "/sessions",
-        muted(),
+        theme.muted,
     );
 
     // Les réglages restent ancrés en bas. La hauteur supplémentaire revient
@@ -113,18 +98,24 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
         (tools + 3, 5),
         (tools + 4, 6),
         (tools + 5, 7),
-        (height - 2, 9),
+        (height - 3, 9),
+        (height - 2, 13),
         (height - 1, 8),
     ] {
         let style = if state.menu.as_ref().is_some_and(|m| m.page == n) {
-            accent().bg(SELECTED)
+            theme.accent.bg(theme.selected)
         } else {
-            Style::default().fg(INK)
+            Style::default().fg(theme.ink)
+        };
+        let hint = if n == 13 {
+            theme.name.into()
+        } else {
+            format!("F{}", n + 1)
         };
         link(
             y,
             format!("  {}", PAGES[n]),
-            &format!("F{}", n + 1),
+            &hint,
             crate::studio::PAGE_COMMANDS[n],
             style,
         );
@@ -132,8 +123,8 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
 
     let active = &state.tabs[state.active];
     let parent = active.parent.unwrap_or(state.active);
-    let capacity = usize::from(tools - 3);
-    state.tree = Rect::new(side.x, side.y + 3, side.width, tools - 3);
+    let capacity = usize::from(tools - tree_start);
+    state.tree = Rect::new(side.x, side.y + tree_start, side.width, tools - tree_start);
     let mut rows = Vec::new();
     let mut focus = 0;
     for i in tabs {
@@ -157,9 +148,9 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
             '·'
         };
         let style = if selected {
-            accent().bg(SELECTED).add_modifier(Modifier::BOLD)
+            theme.accent.bg(theme.selected).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(INK)
+            Style::default().fg(theme.ink)
         };
         let indent = if t.parent.is_some() { "  " } else { "" };
         rows.push((
@@ -177,7 +168,7 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
                 rows.push((
                     format!("   ├ Sous-agents · {children}  F12"),
                     "/subagent".into(),
-                    muted(),
+                    theme.muted,
                 ));
             }
         }
@@ -185,7 +176,7 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
             rows.push((
                 format!("   ├ Étapes · {}  Alt ↑↓", t.timeline.len()),
                 "/steps".into(),
-                muted(),
+                theme.muted,
             ));
             let pos = t
                 .timeline
@@ -196,9 +187,9 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
             let first = (pos + 1).saturating_sub(limit);
             for (n, step) in t.timeline.iter().enumerate().skip(first).take(limit) {
                 let style = if Some(step.raw) == active.app.anchor || step.mark == '▶' {
-                    accent()
+                    theme.accent
                 } else {
-                    muted()
+                    theme.muted
                 };
                 rows.push((
                     format!("     {} {}", step.mark, step.label),
@@ -214,7 +205,7 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
             .iter()
             .any(|t| t.cfg.cwd == active.cfg.cwd && t.cfg.session.as_ref() == Some(id))
         {
-            rows.push((format!(" ◷ {name}"), format!("/resume {id}"), muted()));
+            rows.push((format!(" ◷ {name}"), format!("/resume {id}"), theme.muted));
         }
     }
     state.tree_max = rows.len().saturating_sub(capacity);
@@ -224,7 +215,7 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
         .min(state.tree_max);
     state.tree_offset = Some(first);
     for (y, (text, cmd, style)) in rows.into_iter().skip(first).take(capacity).enumerate() {
-        let r = row(side, 3 + y as u16);
+        let r = row(side, tree_start + y as u16);
         frame.render_widget(Paragraph::new(clip(text, r.width as usize)).style(style), r);
         state.hits.push((r, cmd));
     }
@@ -233,7 +224,8 @@ fn sidebar(frame: &mut Frame, state: &mut Studio, rail: Rect, project: &str) {
 pub fn studio(frame: &mut Frame, state: &mut Studio) {
     let area = frame.area();
     state.hits.clear();
-    paint(frame, area, BG);
+    let theme = state.theme();
+    paint(frame, area, theme.bg, theme);
     let wide = state.sidebar.unwrap_or(area.width >= 92) && area.width >= 64 && area.height >= 20;
     let compact = area.height < 10 || area.width < 36;
     let nav = if wide { 29 } else { 0 };
@@ -261,7 +253,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             |(name, _)| name.clone(),
         );
     if !compact {
-        paint(frame, header, FIELD);
+        paint(frame, header, theme.field, theme);
         let [toggle, brand, title, mode, menu] = Layout::horizontal([
             Constraint::Length(if area.width >= 64 && area.height >= 20 {
                 5
@@ -276,29 +268,32 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         .areas(header);
         if toggle.width > 0 {
             frame.render_widget(
-                Line::styled(if wide { "  ◀  " } else { "  ▶  " }, accent().bg(SELECTED)),
+                Line::styled(
+                    if wide { "  ◀  " } else { "  ▶  " },
+                    theme.accent.bg(theme.selected),
+                ),
                 toggle,
             );
             state.hits.push((toggle, "/sidebar".into()));
         }
         frame.render_widget(
-            Line::styled("  ◈  harness", accent().add_modifier(Modifier::BOLD)),
+            Line::styled("  ◈  harness", theme.accent.add_modifier(Modifier::BOLD)),
             brand,
         );
         frame.render_widget(
             Line::from(vec![
-                Span::styled(format!("{project}  /  "), muted()),
+                Span::styled(format!("{project}  /  "), theme.muted),
                 Span::raw(&tab.title),
             ]),
             title,
         );
-        frame.render_widget(Line::styled("  Ctrl K   ☰ ", accent()), menu);
+        frame.render_widget(Line::styled("  Ctrl K   ☰ ", theme.accent), menu);
         state.hits.push((menu, "/menu".into()));
         let hint = if mode.width > 12 { "  ⇧ Tab" } else { "" };
         frame.render_widget(
             Line::styled(
                 format!("  {}{hint}", tab.cfg.mode.as_str()),
-                accent().bg(SELECTED),
+                theme.accent.bg(theme.selected),
             ),
             mode,
         );
@@ -319,7 +314,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
     state.chat = chat;
     let app = &mut state.tabs[state.active].app;
     let empty = app.transcript.len() == 1 && app.transcript.lines()[0].is_empty() && !app.busy;
-    draw_area(frame, app, chat);
+    draw_area(frame, app, chat, theme);
     if let Some(p) = &app.palette {
         for offset in 0..p.visible().len() {
             state.hits.push((
@@ -337,12 +332,12 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         frame.render_widget(
             Line::styled(
                 "◈  Nouvelle conversation",
-                accent().add_modifier(Modifier::BOLD),
+                theme.accent.add_modifier(Modifier::BOLD),
             ),
             row(welcome, 0),
         );
         frame.render_widget(
-            Line::styled(format!("Dans {project}"), muted()),
+            Line::styled(format!("Dans {project}"), theme.muted),
             row(welcome, 1),
         );
         for (i, (label, hint, cmd)) in [
@@ -357,16 +352,16 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             let r = row(welcome, 3 + i as u16);
             frame.render_widget(
                 Line::from(vec![
-                    Span::styled("  ›  ", accent()),
+                    Span::styled("  ›  ", theme.accent),
                     Span::raw(format!("{label:<29}")),
-                    Span::styled(hint, muted()),
+                    Span::styled(hint, theme.muted),
                 ]),
                 r,
             );
             state.hits.push((r, cmd.into()));
         }
         frame.render_widget(
-            Line::styled("  / Commandes    @ Fichiers    Ctrl K Menu", muted()),
+            Line::styled("  / Commandes    @ Fichiers    Ctrl K Menu", theme.muted),
             row(welcome, 8),
         );
     }
@@ -392,11 +387,11 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         );
         frame.render_widget(
             Paragraph::new(text)
-                .style(Style::default().bg(PANEL))
+                .style(Style::default().bg(theme.panel).fg(theme.ink))
                 .block(
                     Block::bordered()
                         .border_type(BorderType::Rounded)
-                        .border_style(accent())
+                        .border_style(theme.accent)
                         .title(format!(" {} · clé en mémoire ", cfg.provider.id.as_str())),
                 ),
             panel,
@@ -415,11 +410,11 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         );
         state.hits.retain(|(rect, _)| !panel.intersects(*rect));
         frame.render_widget(Clear, panel);
-        paint(frame, panel, PANEL);
+        paint(frame, panel, theme.panel, theme);
         frame.render_widget(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(accent())
+                .border_style(theme.accent)
                 .title(format!(
                     "  {}   {}/{}  ",
                     PAGES[menu.page],
@@ -431,7 +426,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         let inside = inset(panel, 2, 1);
         let search = row(inside, 0);
         frame.render_widget(
-            Paragraph::new(format!("  /  {}", menu.query)).style(Style::default().bg(FIELD)),
+            Paragraph::new(format!("  /  {}", menu.query)).style(Style::default().bg(theme.field)),
             search,
         );
         let col = u16::try_from(5 + menu.query.chars().count())
@@ -442,7 +437,10 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         let capacity = inside.height.saturating_sub(3) as usize;
         let start = (menu.selected + 1).saturating_sub(capacity);
         if count == 0 {
-            frame.render_widget(Line::styled("  Aucun résultat", muted()), row(inside, 2));
+            frame.render_widget(
+                Line::styled("  Aucun résultat", theme.muted),
+                row(inside, 2),
+            );
         }
         for (pos, (idx, item)) in menu
             .filtered()
@@ -454,33 +452,98 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             let r = row(inside, 2 + pos as u16);
             let active = idx == menu.selected;
             if active {
-                paint(frame, r, SELECTED);
+                paint(frame, r, theme.selected, theme);
             }
-            let [name, detail] =
-                Layout::horizontal([Constraint::Percentage(44), Constraint::Fill(1)]).areas(r);
+            let session =
+                item.command.starts_with("/resume ") || item.command.starts_with("restore ");
+            let actions = if session && r.width >= 38 {
+                15
+            } else if menu.page == 13 && r.width >= 38 {
+                9
+            } else {
+                0
+            };
+            let [name, detail, buttons] = Layout::horizontal([
+                Constraint::Percentage(44),
+                Constraint::Fill(1),
+                Constraint::Length(actions),
+            ])
+            .areas(r);
             frame.render_widget(
                 Line::styled(
                     clip(
                         format!(" {} {}", if active { "›" } else { " " }, item.label),
                         name.width as usize,
                     ),
-                    if active { accent() } else { Style::default() },
+                    if active {
+                        theme.accent
+                    } else {
+                        Style::default()
+                    },
                 ),
                 name,
             );
             frame.render_widget(
-                Line::styled(clip(item.detail.clone(), detail.width as usize), muted()),
+                Line::styled(
+                    clip(item.detail.clone(), detail.width as usize),
+                    theme.muted,
+                ),
                 detail,
             );
             state.hits.push((r, format!("#{idx}")));
+            if menu.page == 13
+                && actions > 0
+                && let Some(palette) = Theme::find(&item.label)
+            {
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::styled("   ", Style::default().bg(palette.bg)),
+                        Span::styled(" Aa", palette.accent.bg(palette.panel)),
+                        Span::styled(" +", Style::default().fg(palette.added).bg(palette.field)),
+                        Span::styled("-", Style::default().fg(palette.removed).bg(palette.field)),
+                    ]),
+                    buttons,
+                );
+            } else if session && actions > 0 {
+                let [archive, delete] =
+                    Layout::horizontal([Constraint::Length(11), Constraint::Length(4)])
+                        .areas(buttons);
+                frame.render_widget(
+                    Line::styled(
+                        if menu.page == 14 {
+                            " Restaurer"
+                        } else {
+                            " Archiver"
+                        },
+                        theme.accent,
+                    ),
+                    archive,
+                );
+                frame.render_widget(
+                    Line::styled(" × ", Style::default().fg(theme.removed)),
+                    delete,
+                );
+                state.hits.push((archive, format!("action:archive:{idx}")));
+                state.hits.push((delete, format!("action:delete:{idx}")));
+            }
         }
         let hints = match menu.page {
+            _ if menu
+                .entries
+                .iter()
+                .any(|e| e.command.starts_with("delete ")) =>
+            {
+                "Suppression irréversible · Entrée Valider · Esc Annuler"
+            }
+            2 => "Entrée Ouvrir   Ctrl+A Archiver   Ctrl+D Supprimer   Esc",
+            13 => "↑↓ Aperçu   Entrée Appliquer   Esc Annuler",
+            14 => "Entrée Restaurer   Ctrl+D Supprimer   Esc",
             4 => "↔ Pages  Ctrl+U Utiliser  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
             3..=7 | 10 => "↔ Pages  Entrée  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
             _ => "↔ Rubriques   ↑↓ Choisir   Entrée   Esc",
         };
         frame.render_widget(
-            Line::styled(format!(" {hints}  ·  {count}"), muted()),
+            Line::styled(format!(" {hints}  ·  {count}"), theme.muted),
             row(inside, inside.height - 1),
         );
     }
@@ -488,10 +551,10 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
 
 #[cfg(test)]
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    draw_area(frame, app, frame.area());
+    draw_area(frame, app, frame.area(), &crate::theme::THEMES[0]);
 }
 
-fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_area(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     if area.is_empty() {
         return;
     }
@@ -533,7 +596,7 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
         .enumerate()
         .skip(start)
         .take(app.viewport)
-        .map(|(row, text)| line_for(app, row, text))
+        .map(|(row, text)| line_for(app, row, text, theme))
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[0]);
 
@@ -555,16 +618,16 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
                 let line = Line::from(clip(line, chunks[1].width as usize));
                 if chosen {
-                    line.style(Style::default().bg(SELECTED))
+                    line.style(Style::default().bg(theme.selected))
                 } else if palette.kind == Kind::File {
-                    line.style(muted())
+                    line.style(theme.muted)
                 } else {
                     line
                 }
             })
             .collect();
         frame.render_widget(
-            Paragraph::new(rows).style(Style::default().bg(PANEL)),
+            Paragraph::new(rows).style(Style::default().bg(theme.panel)),
             chunks[1],
         );
     }
@@ -575,12 +638,12 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
     // les touches, et la question vit dans la barre d'etat. La peindre aux deux
     // endroits doublait le texte le plus long de l'ecran, justement celui qu'on
     // doit lire avant d'autoriser un outil.
-    paint(frame, chunks[2], FIELD);
+    paint(frame, chunks[2], theme.field, theme);
     let input = if roomy {
         frame.render_widget(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(if app.busy { accent() } else { muted() }),
+                .border_style(if app.busy { theme.accent } else { theme.muted }),
             chunks[2],
         );
         inset(chunks[2], 2, 1)
@@ -591,10 +654,10 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.pending {
         Some(_) => frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("\u{203A} ", muted()),
+                Span::styled("\u{203A} ", theme.muted),
                 Span::styled(
                     "y = autoriser \u{00B7} n = refuser",
-                    Style::default().fg(Color::Rgb(120, 200, 120)),
+                    Style::default().fg(theme.added),
                 ),
             ])),
             input,
@@ -602,9 +665,9 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
         None => {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("\u{203A} ", accent()),
+                    Span::styled("\u{203A} ", theme.accent),
                     if visible.is_empty() && roomy {
-                        Span::styled("Votre message…    / commandes    @ fichiers", muted())
+                        Span::styled("Votre message…    / commandes    @ fichiers", theme.muted)
                     } else {
                         Span::raw(visible)
                     },
@@ -628,13 +691,16 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
     // --- Barre d'etat. Pendant une approbation elle prend DEUX lignes, et
     // c'est la question qui les occupe : `wrap` la replie au lieu de la couper
     // au bord droit, ou l'utilisateur autoriserait ce qu'il ne voit pas.
-    let mut segments: Vec<Span> = vec![Span::styled(app.status.clone(), accent())];
+    let mut segments: Vec<Span> = vec![Span::styled(app.status.clone(), theme.accent)];
     // Le separateur appartient au segment SUIVANT : sans lui, `tok` et
     // l'animation se collent (`~1234/30000 tok· 1.2 s`).
-    let sep = || Span::styled(" \u{00B7} ", muted());
+    let sep = || Span::styled(" \u{00B7} ", theme.muted);
     if app.scroll > 0 {
         segments.push(sep());
-        segments.push(Span::styled(format!("\u{2191} {}", app.scroll), muted()));
+        segments.push(Span::styled(
+            format!("\u{2191} {}", app.scroll),
+            theme.muted,
+        ));
     }
     if app.busy {
         // L'attente se voit : une image d'animation et le temps qui court.
@@ -642,25 +708,26 @@ fn draw_area(frame: &mut Frame, app: &mut App, area: Rect) {
         segments.push(sep());
         segments.push(Span::styled(
             format!("{} {}", app.spinner(), human_ms(app.elapsed_ms())),
-            Style::default().fg(ACCENT),
+            theme.accent,
         ));
     } else if let Some(ms) = app.elapsed_ms() {
         // Tour fini : on garde le total sous les yeux. Il ne disparait qu'au
         // tour suivant, sinon on ne saurait jamais combien de temps a pris la
         // reponse qu'on vient de lire.
         segments.push(sep());
-        segments.push(Span::styled(human_ms(Some(ms)), muted()));
+        segments.push(Span::styled(human_ms(Some(ms)), theme.muted));
     }
     if let Some(notice) = app.notice_text() {
         segments.push(sep());
-        segments.push(Span::styled(notice.to_string(), accent()));
+        segments.push(Span::styled(notice.to_string(), theme.accent));
     }
     let bar = match &app.pending {
         Some(question) => Paragraph::new(format!("? {question}")),
         None => Paragraph::new(Line::from(shorten(segments, chunks[3].width as usize))),
     };
     frame.render_widget(
-        bar.style(Style::default().bg(BG)).wrap(Wrap { trim: true }),
+        bar.style(Style::default().bg(theme.bg))
+            .wrap(Wrap { trim: true }),
         chunks[3],
     );
 }
@@ -719,23 +786,23 @@ fn clip(text: String, width: usize) -> String {
 /// La couleur d'une ligne, deduite de son prefixe. Le transcript est du texte
 /// brut ; c'est ici, et nulle part ailleurs, qu'on decide qu'un `+` est un
 /// ajout et qu'un `-` est une suppression.
-fn prefix_style(text: &str) -> Style {
+fn prefix_style(text: &str, theme: &Theme) -> Style {
     if text.starts_with("› ") {
-        accent().add_modifier(Modifier::BOLD)
+        theme.accent.add_modifier(Modifier::BOLD)
     } else if text.starts_with("  ✗") {
-        Style::default().fg(REMOVED)
+        Style::default().fg(theme.removed)
     } else if text.starts_with("  ✓") || text.starts_with("  ·") {
-        muted()
+        theme.muted
     } else if text.starts_with("\u{25B8} ") || text.starts_with("\u{25BE} ") {
-        accent()
+        theme.accent
     } else if text.starts_with("--- ") || text.starts_with("+++ ") {
-        muted().add_modifier(Modifier::BOLD)
+        theme.muted.add_modifier(Modifier::BOLD)
     } else if text.starts_with("@@") {
-        Style::default().fg(HUNK)
+        Style::default().fg(theme.hunk)
     } else if text.starts_with('+') {
-        Style::default().fg(ADDED)
+        Style::default().fg(theme.added)
     } else if text.starts_with('-') {
-        Style::default().fg(REMOVED)
+        Style::default().fg(theme.removed)
     } else {
         Style::default()
     }
@@ -743,8 +810,8 @@ fn prefix_style(text: &str) -> Style {
 
 /// Une ligne d'ecran : sa couleur de prefixe, plus la selection par-dessus.
 /// Un fragment surligne l'est au CARACTERE : la selection n'est pas la ligne.
-fn line_for(app: &App, row: usize, text: &str) -> Line<'static> {
-    let base = prefix_style(text);
+fn line_for(app: &App, row: usize, text: &str, theme: &Theme) -> Line<'static> {
+    let base = prefix_style(text, theme);
     let Some(sel) = app.selection else {
         return Line::styled(text.to_string(), base);
     };
@@ -970,7 +1037,7 @@ mod tests {
             .expect("un caractere");
         assert_eq!(
             buffer[(first, row)].fg,
-            REMOVED,
+            crate::theme::THEMES[0].removed,
             "une suppression est rouge, pas grise :\n{frame}",
             frame = (0..12)
                 .map(|y| (0..40)

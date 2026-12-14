@@ -3,6 +3,7 @@ use crate::app::{Action, App};
 use crate::commands::COMMANDS;
 use crate::config::AppConfig;
 use crate::engine::{Engine, Out, short};
+use crate::theme::{THEMES, Theme};
 use harness::tools::ToolResult;
 use harness::workspace::{Workspace, check_event, claim_cron, config_file, cron_matches, split};
 use harness::{PermissionMode, SessionStore, StopReason};
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PAGE_COMMANDS: [&str; 13] = [
+pub const PAGE_COMMANDS: [&str; 15] = [
     "/menu",
     "/tabs",
     "/sessions",
@@ -30,8 +31,10 @@ pub const PAGE_COMMANDS: [&str; 13] = [
     "/skill",
     "/subagent",
     "/steps",
+    "/theme",
+    "/archives",
 ];
-pub const PAGES: [&str; 13] = [
+pub const PAGES: [&str; 15] = [
     "Commandes",
     "Onglets",
     "Sessions",
@@ -45,6 +48,8 @@ pub const PAGES: [&str; 13] = [
     "Skills",
     "Sous-agents",
     "Étapes",
+    "Thèmes",
+    "Archives",
 ];
 
 pub struct Step {
@@ -98,7 +103,7 @@ impl Tab {
             engine: Engine::start(cfg.clone(), delegate),
             cfg,
             app,
-            title: "Nouvelle session".into(),
+            title: "Brouillon".into(),
             approval: None,
             last: String::new(),
             bot: None,
@@ -116,7 +121,7 @@ impl Tab {
             self.error("Moteur arrêté · ouvrir une nouvelle session");
             return;
         }
-        if self.title == "Nouvelle session" {
+        if self.title == "Brouillon" {
             self.title = short(&text, 28);
         }
         self.app.set_busy(true);
@@ -247,6 +252,15 @@ pub fn headless(mut cfg: AppConfig, trigger: &str) -> Result<(), String> {
 }
 
 impl Studio {
+    pub fn theme(&self) -> &'static Theme {
+        self.menu
+            .as_ref()
+            .filter(|m| m.page == 13)
+            .and_then(|m| m.filtered().nth(m.selected))
+            .and_then(|e| Theme::find(&e.label))
+            .or_else(|| Theme::find(&self.workspace.theme))
+            .unwrap_or(&THEMES[0])
+    }
     pub fn new(mut cfg: AppConfig) -> Self {
         if let Ok(path) = cfg.cwd.canonicalize() {
             cfg.cwd = path;
@@ -360,25 +374,50 @@ impl Studio {
                 }
             }
             1 => {
-                add("+ Nouvelle session", "Ctrl+N", "/new".into());
                 for i in self.project_tabs() {
                     let t = &self.tabs[i];
                     add(&t.title, &t.cfg.label(), format!("/tabs {}", i + 1));
                 }
             }
-            2 => {
-                add("+ Nouvelle session", "Ctrl+N", "/new".into());
+            2 | 14 => {
+                let archived = page == 14;
+                let dir = if archived {
+                    tab.cfg.session_dir.join("archive")
+                } else {
+                    tab.cfg.session_dir.clone()
+                };
                 if tab.cfg.persist {
-                    for session in SessionStore::inspect(&tab.cfg.session_dir) {
+                    for session in SessionStore::inspect(&dir) {
                         if !tab.cfg.owns_session(&session.meta.cwd) || session.messages == 0 {
                             continue;
                         }
                         add(
                             session.first_user.as_deref().unwrap_or("Sans titre"),
-                            &format!("{} · {} msg", session.meta.id, session.messages),
-                            format!("/resume {}", session.meta.id),
+                            &format!(
+                                "{} · {} msg",
+                                session.meta.created_at.get(..10).unwrap_or_default(),
+                                session.messages
+                            ),
+                            format!(
+                                "{} {}",
+                                if archived { "restore" } else { "/resume" },
+                                session.meta.id
+                            ),
                         );
                     }
+                }
+                if archived {
+                    add(
+                        "← Sessions",
+                        "Revenir aux conversations",
+                        "/sessions".into(),
+                    );
+                } else {
+                    add(
+                        "Archives ›",
+                        "Restaurer une conversation",
+                        "/archives".into(),
+                    );
                 }
             }
             3 => {
@@ -490,6 +529,7 @@ impl Studio {
                 }
             }
             8 => {
+                add("Thème", self.theme().name, "/theme".into());
                 add("Provider actif", &tab.cfg.label(), "/providers".into());
                 add(
                     "Modèle · nouvel onglet",
@@ -634,13 +674,29 @@ impl Studio {
                     );
                 }
             }
+            13 => {
+                for theme in THEMES.iter() {
+                    add(
+                        theme.name,
+                        theme.description,
+                        format!("/theme {}", theme.name),
+                    );
+                }
+            }
             _ => unreachable!("rubrique inconnue"),
         }
         self.menu = Some(Menu {
             page,
             entries,
             query: String::new(),
-            selected: 0,
+            selected: if page == 13 {
+                THEMES
+                    .iter()
+                    .position(|t| t.name == self.workspace.theme)
+                    .unwrap_or_default()
+            } else {
+                0
+            },
         });
     }
 
@@ -690,7 +746,11 @@ impl Studio {
         let Some(entry) = menu.filtered().nth(menu.selected) else {
             return;
         };
-        if entry.command.ends_with(' ') {
+        if let Some(id) = entry.command.strip_prefix("restore ") {
+            self.manage_session(id, true, false);
+        } else if let Some(id) = entry.command.strip_prefix("delete ") {
+            self.manage_session(id, menu.page == 14, true);
+        } else if entry.command.ends_with(' ') {
             self.prefill(
                 if entry.command.ends_with(": ") {
                     entry.command.trim_end()
@@ -723,6 +783,32 @@ impl Studio {
             return;
         };
         let (cmd, args) = split(&entry.command);
+        if matches!(menu.page, 2 | 14) && matches!(cmd, "/resume" | "restore") {
+            let archived = menu.page == 14;
+            let id = args.to_owned();
+            if action == 'a' {
+                self.manage_session(&id, archived, false);
+            } else if action == 'd' {
+                self.menu = Some(Menu {
+                    page: menu.page,
+                    selected: 0,
+                    query: String::new(),
+                    entries: vec![
+                        Entry {
+                            label: "Annuler".into(),
+                            detail: entry.label.clone(),
+                            command: PAGE_COMMANDS[menu.page].into(),
+                        },
+                        Entry {
+                            label: "Supprimer définitivement".into(),
+                            detail: id.clone(),
+                            command: format!("delete {id}"),
+                        },
+                    ],
+                });
+            }
+            return;
+        }
         let (op, rest) = split(args);
         if menu.page == 3 && (cmd != "/project" || op != "open") {
             return;
@@ -778,6 +864,103 @@ impl Studio {
         self.prefill(&text, "Entrée pour valider · Échap pour annuler");
     }
 
+    fn manage_session(&mut self, id: &str, archived: bool, delete: bool) {
+        self.menu = None;
+        match self.change_session(id, archived, delete) {
+            Ok(()) => {
+                self.load_recent();
+                self.tabs[self.active].app.set_notice(if delete {
+                    "Session supprimée"
+                } else if archived {
+                    "Session restaurée"
+                } else {
+                    "Session archivée"
+                });
+                self.menu(if archived && delete { 14 } else { 2 });
+            }
+            Err(error) => self.tabs[self.active].app.set_notice(error),
+        }
+    }
+
+    fn change_session(&mut self, id: &str, archived: bool, delete: bool) -> Result<(), String> {
+        let cfg = &self.tabs[self.active].cfg;
+        let archive = cfg.session_dir.join("archive");
+        let (source, target) = if archived {
+            (&archive, &cfg.session_dir)
+        } else {
+            (&cfg.session_dir, &archive)
+        };
+        let store = SessionStore::open(source, id).map_err(|e| e.to_string())?;
+        if !cfg.persist || store.meta.id != id || !cfg.owns_session(&store.meta.cwd) {
+            return Err("Session hors du projet".into());
+        }
+        let open = self
+            .tabs
+            .iter()
+            .position(|t| t.cfg.session_dir == *source && t.cfg.session.as_deref() == Some(id));
+        if let Some(i) = open {
+            self.can_close(i)?;
+            if !self.tabs[i].app.input.is_empty() {
+                return Err("Brouillon présent · vider la saisie avant de fermer".into());
+            }
+        }
+        if delete {
+            std::fs::remove_file(store.file).map_err(|e| e.to_string())?;
+        } else {
+            let destination = target.join(format!("{id}.jsonl"));
+            if destination.exists() {
+                return Err("Une session de même identifiant existe déjà".into());
+            }
+            std::fs::create_dir_all(target)
+                .and_then(|()| std::fs::rename(store.file, destination))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(i) = open {
+            self.remove_tab(i, true);
+        }
+        Ok(())
+    }
+
+    fn can_close(&self, i: usize) -> Result<(), String> {
+        if self.tabs[i].app.busy {
+            return Err("Interrompre ce tour avant de fermer".into());
+        }
+        if self.tabs.iter().any(|t| t.parent == Some(i)) {
+            return Err("Fermer d'abord les sous-agents · F12".into());
+        }
+        Ok(())
+    }
+
+    fn remove_tab(&mut self, i: usize, keep_project: bool) {
+        let old = self.tabs.remove(i);
+        for t in &mut self.tabs {
+            if let Some(parent) = &mut t.parent
+                && *parent > i
+            {
+                *parent -= 1;
+            }
+        }
+        if self.active != i {
+            if self.active > i {
+                self.active -= 1;
+            }
+        } else if let Some(next) = old.parent.or_else(|| {
+            self.tabs
+                .iter()
+                .position(|t| t.cfg.cwd == old.cfg.cwd && t.parent.is_none())
+        }) {
+            self.active = next;
+        } else if keep_project {
+            let mut cfg = old.cfg.clone();
+            cfg.session = None;
+            self.tabs.push(Tab::new(cfg));
+            self.active = self.tabs.len() - 1;
+        } else {
+            self.active = i.min(self.tabs.len() - 1);
+        }
+        self.focus(self.active);
+    }
+
     fn open(&mut self, mut cfg: AppConfig, id: Option<String>) -> Result<(), String> {
         if let Some(ref id) = id
             && let Some(i) = self.tabs.iter().position(|tab| {
@@ -825,6 +1008,10 @@ impl Studio {
             return Ok(());
         }
         match cmd {
+            "/theme" => {
+                let theme = Theme::find(args).ok_or("Thème introuvable · /theme")?;
+                self.edit(i, cmd, theme.name)?;
+            }
             "/sidebar" => {
                 self.sidebar = Some(self.tree.is_empty());
                 tab.app.selection = None;
@@ -844,36 +1031,26 @@ impl Studio {
             }
             "/exit" | "/quit" => self.quit = true,
             "/new" => {
+                if tab.cfg.session.is_none()
+                    && !tab.app.busy
+                    && tab.app.input.is_empty()
+                    && tab.app.transcript.len() == 1
+                    && tab.parent.is_none()
+                    && tab.bot.is_none()
+                    && !tab.stopped
+                {
+                    tab.app.set_notice("Brouillon prêt");
+                    return Ok(());
+                }
                 let cfg = tab.cfg.clone();
                 return self.open(cfg, None);
             }
             "/close" => {
-                if tab.app.busy {
-                    return Err("Interrompre ce tour avant de fermer".into());
-                }
+                self.can_close(i)?;
                 if self.tabs.len() == 1 {
                     return Err("Dernier onglet · Ctrl+Q pour quitter".into());
                 }
-                if self.tabs.iter().any(|t| t.parent == Some(i)) {
-                    return Err("Fermer d'abord les sous-agents · F12".into());
-                }
-                let old = self.tabs.remove(i);
-                for t in &mut self.tabs {
-                    if let Some(parent) = &mut t.parent
-                        && *parent > i
-                    {
-                        *parent -= 1;
-                    }
-                }
-                self.active = old
-                    .parent
-                    .or_else(|| {
-                        self.tabs
-                            .iter()
-                            .position(|t| t.cfg.cwd == old.cfg.cwd && t.parent.is_none())
-                    })
-                    .unwrap_or(i.min(self.tabs.len() - 1));
-                self.focus(self.active);
+                self.remove_tab(i, false);
                 self.load_recent();
             }
             "/tabs" if !args.is_empty() => {
@@ -1320,7 +1497,7 @@ impl Studio {
                     Out::Session(id) => tab.cfg.session = Some(id),
                     Out::Previous(text) => tab.last = text,
                     Out::Line(line) => {
-                        if tab.title == "Nouvelle session"
+                        if tab.title == "Brouillon"
                             && let Some(user) = line.trim().strip_prefix("› ")
                         {
                             tab.title = short(user, 28);
@@ -1332,7 +1509,7 @@ impl Studio {
                         tab.app.clear_conversation();
                         tab.last.clear();
                         if tab.bot.is_none() && tab.parent.is_none() {
-                            tab.title = "Nouvelle session".into();
+                            tab.title = "Brouillon".into();
                         }
                         self.fire(i, "clear", "");
                     }
@@ -1344,6 +1521,7 @@ impl Studio {
                     Out::Busy(false) => {}
                     Out::Status(status) => tab.app.status = status,
                     Out::Diff(diff) => tab.app.push_diff(&diff),
+                    Out::Read(title, body) => tab.app.transcript.push_read(title, &body),
                     Out::Approve { question, reply } => {
                         tab.app.pending = Some(question);
                         tab.approval = Some(reply);
@@ -1410,8 +1588,9 @@ impl Studio {
 
     pub fn key(&mut self, key: KeyEvent) {
         use KeyCode::*;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // AltGr est signalé comme Ctrl+Alt par certains terminaux Windows.
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt;
         if let Some((_, secret)) = &mut self.connection {
             match key.code {
                 Esc => self.connection = None,
@@ -1496,7 +1675,7 @@ impl Studio {
                     modes[(index + 1) % modes.len()].as_str()
                 ));
             }
-            Char(action @ ('e' | 'd' | 'u')) if ctrl && self.menu.is_some() => {
+            Char(action @ ('e' | 'd' | 'u' | 'a')) if ctrl && self.menu.is_some() => {
                 self.menu_action(action)
             }
             _ if self.menu.is_some() => {
@@ -1604,7 +1783,14 @@ impl Studio {
                 .find(|(area, _)| area.contains(point))
             {
                 let cmd = cmd.clone();
-                if let Some(n) = cmd.strip_prefix('!') {
+                if let Some(action) = cmd.strip_prefix("action:")
+                    && let Some((key, n)) = action.split_once(':')
+                {
+                    if let Some(menu) = &mut self.menu {
+                        menu.selected = n.parse().unwrap_or_default();
+                    }
+                    self.menu_action(if key == "archive" { 'a' } else { 'd' });
+                } else if let Some(n) = cmd.strip_prefix('!') {
                     let app = &mut self.tabs[self.active].app;
                     if let Some(p) = app.palette.as_mut() {
                         p.selected = n.parse().unwrap_or_default();
@@ -1691,11 +1877,7 @@ mod tests {
         let start = Instant::now();
         loop {
             studio.drain();
-            if studio
-                .tabs
-                .iter()
-                .all(|t| !t.app.busy && t.cfg.session.is_some())
-            {
+            if studio.tabs.iter().all(|t| !t.app.busy) {
                 return;
             }
             assert!(start.elapsed() < Duration::from_secs(5), "moteur bloqué");
@@ -1842,7 +2024,7 @@ mod tests {
         assert!(!s.schedule(s.minute));
         finish(&mut s);
         assert_eq!(s.tabs.len(), 4);
-        assert_eq!(SessionStore::list(&root.join("sessions")).len(), 4);
+        assert_eq!(SessionStore::list(&root.join("sessions")).len(), 3);
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1896,6 +2078,89 @@ mod tests {
         assert_eq!(s.active, 0);
         assert_eq!(s.tabs[0].app.input_string(), "brouillon");
         assert_eq!(s.recent[0].0, "projet initial");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn altgr_completion_and_ctrl_c_do_not_quit_or_send() {
+        let mut s = setup("altgr");
+        let root = s.tabs[0].cfg.cwd.clone();
+        std::fs::write(root.join("demo.rs"), "").unwrap();
+        s.key(KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(s.tabs[0].app.input_string(), "@");
+        assert_eq!(
+            s.tabs[0].app.palette.as_ref().unwrap().accepted(),
+            Some("@demo.rs")
+        );
+        let clear = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        s.key(clear);
+        s.key(clear);
+        assert!(!s.quit && s.tabs[0].app.input.is_empty() && s.tabs[0].app.palette.is_none());
+        assert_eq!(s.tabs[0].app.cursor, 0);
+        s.dispatch("/new").unwrap();
+        assert_eq!(s.tabs.len(), 1);
+        assert!(!root.join("sessions").exists());
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn themes_preview_cancel_and_persist_without_messages() {
+        let mut s = setup("themes");
+        let root = s.tabs[0].cfg.cwd.clone();
+        s.dispatch("/theme").unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        let mut colors = BTreeSet::new();
+        for i in 0..10 {
+            s.menu.as_mut().unwrap().selected = i;
+            terminal.draw(|f| crate::ui::studio(f, &mut s)).unwrap();
+            let bg = terminal.backend().buffer()[(119, 5)].bg;
+            assert_eq!(bg, THEMES[i].bg);
+            colors.insert(format!("{bg:?}"));
+        }
+        assert_eq!(colors.len(), 10);
+        s.key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(s.theme().name, "Menthe");
+        s.dispatch("/theme").unwrap();
+        s.key(KeyEvent::from(KeyCode::Down));
+        s.choose();
+        assert_eq!(
+            Workspace::load(s.file.as_deref().unwrap()).unwrap().theme,
+            "Minuit"
+        );
+        assert!(!root.join("sessions").exists());
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_restore_and_confirm_deletion_from_history() {
+        let mut s = setup("archive");
+        let root = s.tabs[0].cfg.cwd.clone();
+        let dir = root.join("sessions");
+        s.dispatch("Conversation à conserver").unwrap();
+        finish(&mut s);
+        let id = s.tabs[0].cfg.session.clone().unwrap();
+        s.menu(2);
+        s.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(s.tabs[0].cfg.session.is_none());
+        assert!(SessionStore::list(&dir).is_empty());
+        assert_eq!(SessionStore::list(&dir.join("archive"))[0].id, id);
+        s.menu(14);
+        s.choose();
+        assert_eq!(SessionStore::open(&dir, &id).unwrap().messages().len(), 2);
+        s.menu_action('d');
+        s.choose();
+        assert_eq!(SessionStore::list(&dir).len(), 1);
+        s.menu_action('d');
+        s.key(KeyEvent::from(KeyCode::Down));
+        s.choose();
+        assert!(SessionStore::list(&dir).is_empty());
+        assert!(s.recent.is_empty());
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }

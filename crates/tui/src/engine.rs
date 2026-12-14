@@ -54,6 +54,7 @@ pub enum Out {
     /// Diff d'une modification de fichier, en-tete `--- a/` compris. L'UI le
     /// replie ; le texte reste intact pour la selection.
     Diff(String),
+    Read(String, String),
     /// Demande d'approbation : l'UI repond `true`/`false` sur `reply`.
     Approve {
         question: String,
@@ -151,7 +152,11 @@ fn build(
         extra: None,
     });
 
-    let session = open_session(cfg, notify);
+    let session = if cfg.session.is_some() {
+        open_session(cfg, notify)
+    } else {
+        None
+    };
     let history = session.as_ref().map_or_default(|store| store.messages());
 
     let abort = Arc::new(AtomicBool::new(false));
@@ -264,7 +269,27 @@ fn run(
 
     if let Some(session) = agent.session() {
         let _ = out.send(Out::Session(session.meta.id.clone()));
+        let mut reads = std::collections::HashMap::new();
         for message in agent.messages().iter().skip(1) {
+            if let harness_core::types::Message::Assistant { tool_calls, .. } = message {
+                for call in tool_calls.iter().filter(|c| c.name == "read_file") {
+                    reads.insert(call.id.as_str(), read_title(&call.args_json));
+                }
+            }
+            if let harness_core::types::Message::Tool {
+                name,
+                tool_call_id,
+                content,
+                is_error: false,
+            } = message
+                && name == "read_file"
+            {
+                let title = reads
+                    .remove(tool_call_id.as_str())
+                    .unwrap_or_else(|| name.clone());
+                let _ = out.send(Out::Read(title, content.clone()));
+                continue;
+            }
             let prefix = match message {
                 harness_core::types::Message::User { .. } => "\n› ",
                 harness_core::types::Message::Tool { .. } => "  · ",
@@ -308,9 +333,18 @@ fn run(
                 }
             }
             Cmd::Line(line) | Cmd::Prompt(line) => {
+                if cfg.persist
+                    && agent.session().is_none()
+                    && !line.trim().is_empty()
+                    && let Some(store) = create_session(cfg, &notify)
+                {
+                    let _ = out.send(Out::Session(store.meta.id.clone()));
+                    agent.set_session(Some(store));
+                }
                 let _ = out.send(Out::Busy(true));
                 let _ = out.send(Out::Line(format!("\n\u{203A} {}\n\n", line.trim())));
                 let mut finished = (StopReason::Error, String::new());
+                let mut reads = std::collections::HashMap::new();
                 agent.send(&line, &mut |mut event| {
                     match &mut event {
                         AgentEvent::Done {
@@ -328,7 +362,7 @@ fn run(
                         }
                         _ => {}
                     }
-                    forward(event, &out)
+                    forward(event, &out, &mut reads)
                 });
                 let _ = out.send(Out::Busy(false));
                 let _ = out.send(Out::Status(status_line(cfg, &agent)));
@@ -339,8 +373,20 @@ fn run(
     let _ = out.send(Out::Exit);
 }
 
+fn read_title(args: &str) -> String {
+    let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+    format!(
+        "read_file · {}",
+        short(args["path"].as_str().unwrap_or("fichier"), 64)
+    )
+}
+
 /// Traduit un evenement d'agent en ce que l'UI sait peindre.
-fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
+fn forward(
+    event: AgentEvent,
+    out: &Sender<Out>,
+    reads: &mut std::collections::HashMap<String, String>,
+) -> ControlFlow<()> {
     match event {
         AgentEvent::Text { delta } => {
             if out.send(Out::Text(delta)).is_err() {
@@ -355,6 +401,11 @@ fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
         // n'annonce pas d'etape : ce serait du bruit avant la premiere reponse.
         AgentEvent::Reasoning { .. } | AgentEvent::TurnStart { .. } => {}
         AgentEvent::ToolRequest { call, args_ok } => {
+            if call.name == "read_file" && args_ok {
+                // Plusieurs lectures peuvent être en vol : associer par id et non par ordre.
+                reads.insert(call.id, read_title(&call.args_json));
+                return ControlFlow::Continue(());
+            }
             let suffix = if args_ok {
                 ""
             } else {
@@ -367,13 +418,18 @@ fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
             )));
         }
         AgentEvent::ToolResult {
+            id,
             name,
             ok,
             preview,
             ms,
             content,
-            ..
         } => {
+            if name == "read_file" && ok {
+                let title = reads.remove(&id).unwrap_or(name);
+                let _ = out.send(Out::Read(format!("{title} · {ms} ms"), content));
+                return ControlFlow::Continue(());
+            }
             let mark = if ok { '\u{2713}' } else { '\u{2717}' };
             // Un outil qui a modifie un fichier joint son diff a son resultat.
             // On l'envoie comme un BLOC et pas comme une ligne : un diff aplati
@@ -441,7 +497,6 @@ fn open_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionS
     if !cfg.persist {
         return None;
     }
-    let _ = std::fs::create_dir_all(&cfg.session_dir);
     if let Some(id) = &cfg.session {
         match SessionStore::open(&cfg.session_dir, id) {
             Ok(store) if cfg.owns_session(&store.meta.cwd) => {
@@ -454,6 +509,10 @@ fn open_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionS
             )),
         }
     }
+    None
+}
+
+fn create_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionStore>> {
     let cwd = cfg.cwd.display().to_string();
     match SessionStore::create(
         &cfg.session_dir,
@@ -488,6 +547,9 @@ pub fn run_once(cfg: &AppConfig, prompt: &str) {
         false
     };
     let Runtime { mut agent, .. } = build(cfg, &notify, Some(Arc::new(approve)), None);
+    if cfg.persist && agent.session().is_none() && !prompt.trim().is_empty() {
+        agent.set_session(create_session(cfg, &notify));
+    }
     let stdout = io::stdout();
     let mut out = stdout.lock();
     agent.send(prompt, &mut |event| {
@@ -658,6 +720,8 @@ mod tests {
             provider,
             registry,
         } = build(&cfg, &|_| {}, None, None);
+        assert!(agent.session().is_none());
+        agent.set_session(create_session(&cfg, &|_| {}));
         agent.send("bonjour", &mut |_| ControlFlow::Continue(()));
         let store = agent.session().unwrap();
         let tmp = store.file.with_extension("jsonl.tmp");
@@ -696,6 +760,7 @@ mod tests {
         }
         engine.shutdown();
         assert!(seen.contains("/compact"), "aide recue: {seen:?}");
+        assert!(!dir.join("sessions").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -744,6 +809,7 @@ mod tests {
                 content: content.into(),
             },
             &tx,
+            &mut std::collections::HashMap::new(),
         );
         let outs: Vec<Out> = rx.try_iter().collect();
         match (outs.first(), outs.get(1)) {
@@ -755,27 +821,44 @@ mod tests {
         }
     }
 
-    /// Un outil qui lit ne doit PAS envoyer de diff : le contenu complet d'un
-    /// fichier n'a rien a faire dans un bloc repliable, il noierait l'ecran.
     #[test]
-    fn un_outil_qui_lit_reste_sur_une_ligne() {
+    fn parallel_reads_keep_their_path_and_body() {
         let (tx, rx) = channel();
+        let mut reads = std::collections::HashMap::new();
+        for id in ["2", "3"] {
+            let _ = forward(
+                AgentEvent::ToolRequest {
+                    call: harness_core::types::ToolCall {
+                        id: id.into(),
+                        name: "read_file".into(),
+                        args_json: format!(r#"{{"path":"{id}.rs"}}"#),
+                    },
+                    args_ok: true,
+                },
+                &tx,
+                &mut reads,
+            );
+        }
         let _ = forward(
             AgentEvent::ToolResult {
                 id: "2".into(),
                 name: "read_file".into(),
                 ok: true,
-                preview: "1| alpha\n2| beta".into(),
+                preview: "1| alpha…".into(),
                 ms: 1,
                 content: "1| alpha\n2| beta".into(),
             },
             &tx,
+            &mut reads,
         );
         let outs: Vec<Out> = rx.try_iter().collect();
-        assert_eq!(outs.len(), 1, "une seule ligne, pas de bloc");
+        assert_eq!(outs.len(), 1);
         match &outs[0] {
-            Out::Line(line) => assert!(line.contains("1| alpha 2| beta"), "{line}"),
-            _ => panic!("attendu une ligne"),
+            Out::Read(title, body) => {
+                assert!(title.contains("2.rs"));
+                assert_eq!(body, "1| alpha\n2| beta");
+            }
+            _ => panic!("bloc de lecture attendu"),
         }
     }
 }

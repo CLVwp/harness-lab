@@ -88,6 +88,12 @@ impl Transcript {
 
     /// Ajoute du texte (peut contenir des `\n`) a la fin du transcript.
     pub fn push(&mut self, text: &str) {
+        let first = self.raw.len().saturating_sub(1);
+        self.append_raw(text);
+        self.rewrap_from(first);
+    }
+
+    fn append_raw(&mut self, text: &str) {
         // Un caractere de controle qui passe (retour chariot d'un outil, cloche,
         // sequence ANSI en clair) ecrit un symbole invisible dans une cellule :
         // le cadre part en morceaux et la largeur des lignes devient fausse.
@@ -103,7 +109,6 @@ impl Transcript {
         // O(lignes du transcript) par poussee, et le moteur pousse a chaque
         // rafale de texte : le total etait en n², la frappe ralentissait au fil
         // de la session.
-        let first = self.raw.len().saturating_sub(1);
         let mut parts = clean.split('\n');
         if let Some(head) = parts.next()
             && let Some(last) = self.raw.last_mut()
@@ -111,7 +116,6 @@ impl Transcript {
             last.push_str(head);
         }
         self.raw.extend(parts.map(str::to_string));
-        self.rewrap_from(first);
     }
 
     pub fn set_width(&mut self, width: usize) {
@@ -127,13 +131,22 @@ impl Transcript {
     /// qu'une fois le bloc ouvert. Un bloc court (six lignes ou moins) s'ouvre
     /// tout seul : replier trois lignes cache plus qu'il n'economise.
     pub fn push_fold(&mut self, title: impl Into<String>, body: &str) {
+        self.push_block(title, body, false);
+    }
+
+    pub fn push_read(&mut self, title: String, body: &str) {
+        self.push_block(title, if body.is_empty() { "(vide)" } else { body }, true);
+    }
+
+    fn push_block(&mut self, title: impl Into<String>, body: &str, collapsed: bool) {
         // Un bloc ne se colle jamais a la fin du paragraphe precedent : sans
         // ligne vide, le resume du diff arriverait au milieu d'une phrase.
         if self.raw.last().is_some_and(|line| !line.is_empty()) {
-            self.raw.push(String::new());
+            self.push("\n");
         }
         let from = self.raw.len() - 1;
-        self.push(body);
+        // Ne pas calculer les lignes d'écran d'un fichier encore plié.
+        self.append_raw(body);
         // Le bloc doit se refermer sur une ligne vide. `push` ecrit toujours
         // dans la DERNIERE ligne brute : si elle appartient au bloc, le texte
         // qui suit la modification atterrit dans le diff.
@@ -146,10 +159,10 @@ impl Transcript {
                 from,
                 to,
                 title: title.into(),
-                open: to - from <= FOLD_AUTO,
+                open: !collapsed && to - from <= FOLD_AUTO,
             });
         }
-        self.rewrap();
+        self.rewrap_from(from);
     }
 
     /// Clic sur une ligne de resume : ouvre ou ferme le bloc. `true` si une
@@ -163,6 +176,16 @@ impl Transcript {
         }
         self.rewrap();
         true
+    }
+
+    pub fn last_fold(&self, start: usize, height: usize) -> Option<usize> {
+        self.fold_row
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .rev()
+            .find_map(|(i, id)| id.map(|_| i))
     }
 
     pub fn lines(&self) -> &[String] {
