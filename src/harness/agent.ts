@@ -17,6 +17,7 @@ import { parseToolArgs } from './args.ts';
 import { TokenBudget } from './budget.ts';
 import { compactHistory } from './compaction.ts';
 import { fitContext } from './context.ts';
+import type { IoGuard } from './io.ts';
 import { authorize, type Approver, type PermissionPolicy, createPolicy } from './permissions.ts';
 import { streamWithRetry } from './retry.ts';
 import type { SessionStore } from './session.ts';
@@ -64,6 +65,8 @@ export type AgentOptions = {
   approve?: Approver;
   nonInteractive?: boolean;
   session?: SessionStore;
+  /** Compteur d'écritures disque : startTurn/endTurn encadrent chaque send. */
+  io?: IoGuard;
   /** Ou ecrire les diagnostics (retry...). Defaut : stderr, la TUI passe son transcript. */
   log?: (text: string) => void;
   toolTimeoutMs?: number;
@@ -98,6 +101,27 @@ export function createAgent(opts: AgentOptions): Agent {
   }
 
   async function* send(userText: string, runOpts: { signal?: AbortSignal } = {}): AsyncGenerator<AgentEvent, void, void> {
+    opts.io?.startTurn();
+    try {
+      yield* run(userText, runOpts);
+    } finally {
+      // Dernier filet : quoi qu'il arrive (done, erreur, abandon), le buffer de
+      // session part en UN seul appendFile et le tour I/O est comptabilisé.
+      await opts.session?.flush();
+      const turn = opts.io?.endTurn();
+      if (turn && (turn.exceeded || opts.io!.overWarnThreshold())) {
+        const mo = (turn.bytes / 1048576).toFixed(1);
+        log(
+          `\n[io] tour: ${turn.writes} écriture(s), ${mo} Mo` +
+            (turn.exceeded ? ` — plafond ${opts.io!.opts.maxWriteMbPerTurn} Mo/tour dépassé` : '') +
+            (opts.io!.overWarnThreshold() ? ` — session au-dessus du seuil d'alerte (${opts.io!.opts.warnMb} Mo)` : '') +
+            '\n',
+        );
+      }
+    }
+  }
+
+  async function* run(userText: string, runOpts: { signal?: AbortSignal } = {}): AsyncGenerator<AgentEvent, void, void> {
     const signal = runOpts.signal;
     lastText = '';
     await persist({ role: 'user', content: userText });
@@ -219,10 +243,12 @@ export function createAgent(opts: AgentOptions): Agent {
         const started = Date.now();
         const parsedArgs = parseToolArgs(call.argsJson);
         yield { type: 'tool_request', call, args: parsedArgs.ok ? parsedArgs.value : null };
-        const { message, preview, ok } = await executeToolCall(call, { ...opts, policy, maxOutputChars }, { cwd: opts.cwd, signal, maxOutputChars }, toolTimeoutMs);
+        const { message, preview, ok } = await executeToolCall(call, { ...opts, policy, maxOutputChars }, { cwd: opts.cwd, signal, maxOutputChars, io: opts.io }, toolTimeoutMs);
         await persist(message);
         yield { type: 'tool_result', id: call.id, name: call.name, ok, preview, ms: Date.now() - started };
       }
+      // Un appendFile par step (pas par message) : compromis crash-safe / usure SSD.
+      await opts.session?.flush();
     }
 
     yield { type: 'done', stopReason: 'max_steps', steps: maxSteps, text: lastText };
@@ -255,7 +281,7 @@ export function createAgent(opts: AgentOptions): Agent {
 }
 
 type ExecuteDeps = AgentOptions & { policy: PermissionPolicy; maxOutputChars: number };
-type ToolCtx = { cwd: string; signal?: AbortSignal; maxOutputChars: number };
+type ToolCtx = { cwd: string; signal?: AbortSignal; maxOutputChars: number; io?: IoGuard };
 
 /** Un appel d'outil ne doit JAMAIS lever : il produit un message `tool`. */
 async function executeToolCall(

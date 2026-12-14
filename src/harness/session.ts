@@ -113,13 +113,31 @@ export class SessionStore {
     return metas.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  private async append(record: Record0): Promise<void> {
-    await appendFile(this.file, `${JSON.stringify(record)}\n`, 'utf8');
+  /**
+   * Buffer d'append : chaque record est mis en mémoire, et `flush()` écrit
+   * tout en UN seul appendFile. Un appendFile par message, c'est un
+   * open/write/close par message — sur une longue session, ça fait des
+   * milliers de petits writes sur le SSD pour un volume total ridicule.
+   * Le format reste append-only : un crash perd au pire le buffer non
+   * flushé (le tour en cours), jamais une ligne à moitié écrite.
+   */
+  private pending: string[] = [];
+
+  private append(record: Record0): void {
+    this.pending.push(`${JSON.stringify(record)}\n`);
+  }
+
+  /** Écrit le buffer en un seul appel disque. Appelé en fin de chaque tour. */
+  async flush(): Promise<void> {
+    if (this.pending.length === 0) return;
+    const chunk = this.pending.join('');
+    this.pending.length = 0;
+    await appendFile(this.file, chunk, 'utf8');
   }
 
   async appendMessage(message: Message): Promise<void> {
     this.messages.push(message);
-    await this.append({ t: 'message', m: message });
+    this.append({ t: 'message', m: message });
   }
 
   async recordUsage(usage: Usage): Promise<void> {
@@ -127,12 +145,12 @@ export class SessionStore {
       inputTokens: this.usage.inputTokens + usage.inputTokens,
       outputTokens: this.usage.outputTokens + usage.outputTokens,
     };
-    await this.append({ t: 'usage', input: usage.inputTokens, output: usage.outputTokens });
+    this.append({ t: 'usage', input: usage.inputTokens, output: usage.outputTokens });
   }
 
   async addNote(text: string): Promise<void> {
     this.notes.push(text);
-    await this.append({ t: 'note', text });
+    this.append({ t: 'note', text });
   }
 
   /**
@@ -143,6 +161,7 @@ export class SessionStore {
    * compactee rejouerait un second message `system` a la reprise.
    */
   async rewrite(messages: Message[]): Promise<void> {
+    await this.flush(); // ne perd pas le buffer en cours avant la réécriture
     const stored = messages.filter((m) => m.role !== 'system');
     this.messages.length = 0;
     this.messages.push(...stored);

@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import type { Message } from './core/types.ts';
 import { loadDotEnv, resolveConfig, buildProvider } from './config.ts';
 import { createAgent, type AgentStopReason } from './harness/agent.ts';
+import { createIoGuard } from './harness/io.ts';
 import { createPolicy, MODE_INFO, normalizeMode } from './harness/permissions.ts';
 import { loadPlatform } from './harness/platform.ts';
 import { buildSystemPrompt } from './harness/prompt.ts';
@@ -142,6 +143,14 @@ async function main(): Promise<number> {
     }
   }
 
+  const io = createIoGuard({
+    warnMb: cfg.ioWarnMb,
+    maxWriteMbPerTurn: cfg.maxWriteMbPerTurn,
+    hotWrites: cfg.ioHotWrites,
+    hotWindowMs: cfg.ioHotWindowMs,
+    maxWritesPerFilePerTurn: cfg.maxWritesPerFilePerTurn,
+  });
+
   const approvalBridge = createApprovalBridge();
   const printMode = flags.print !== undefined || parsed.positionals.length > 0;
   // La TUI n'a de sens que sur un vrai terminal : en pipe (`|`, CI, redirection)
@@ -165,6 +174,7 @@ async function main(): Promise<number> {
     approve: approvalBridge.approve,
     nonInteractive: printMode,
     session,
+    io,
     tokenBudget: flags['token-budget'] ? Number(flags['token-budget']) : undefined,
     log: (text: string) => (logTarget.sink ?? ((t: string) => process.stderr.write(t)))(text),
   });
@@ -218,6 +228,7 @@ async function main(): Promise<number> {
     cwd: cfg.cwd,
     sessionDir: cfg.sessionDir,
     policy,
+    io,
   };
 
   if (tui) {

@@ -110,7 +110,8 @@ src/
     compaction.ts  # resume LLM des vieux tours
     tokens.ts      # estimation + calibration
     retry.ts       # backoff + jitter, streaming non rejouable
-    session.ts     # persistance JSONL
+    session.ts     # persistance JSONL (bufferisee, flush par tour)
+    io.ts          # garde-fou I/O : compte les octets ecrits, detecte les hot files
     budget.ts      # plafond de tokens
     platform.ts    # OS + shell utilises par bash, detectes une fois (cache)
     permissions.ts # allow / ask / deny + escalation
@@ -135,7 +136,7 @@ npm test                  # 108 tests, hors ligne
 npm run demo:5            # une couche a la fois (demo:1 .. demo:8)
 ```
 
-Dans le REPL : `/help`, `/tools`, `/mode`, `/context`, `/compact`, `/clear`, `/exit`.
+Dans le REPL : `/help`, `/tools`, `/mode`, `/context`, `/compact`, `/clear`, `/sessions`, `/io`, `/ssd`, `/exit`.
 Ctrl+C interrompt une génération sans tuer le processus.
 
 Options utiles : `--mode <default|accept|auto|read-only>` (alias `--yolo`,
@@ -173,6 +174,18 @@ default · ollama/qwen3.5:9b · contexte ~2100/3200 ██░░░░ · sessio
 
 En pipe (CI, `| cat`, redirection), on retombe sur le REPL ligne a ligne ;
 `--no-tui` force ce repli. Detail de la couche : `docs/12-tui.md`.
+
+## Garde-fou I/O (protection du SSD)
+
+Le harness compte **chaque octet écrit sur disque** (`src/harness/io.ts`) :
+
+- `write_file` / `edit_file` avec un contenu **identique** n'écrivent rien (no-op comptabilisé) ;
+- toute écriture passe par **fichier temporaire + rename** (atomique, jamais de fichier à moitié écrit) ;
+- au-delà de `HARNESS_MAX_WRITES_PER_FILE_PER_TURN` écritures sur le **même fichier dans un tour**, l'outil refuse et demande un edit regroupé (frein anti-boucle infinie) ;
+- un fichier réécrit `HARNESS_IO_HOT_WRITES` fois en `HARNESS_IO_HOT_WINDOW_MS` ms est signalé **hot file** (write amplification, le bug qui a usé des SSD avec Antigravity) ;
+- la session JSONL est **bufferisée** : un seul `appendFile` par tour au lieu d'un par message.
+
+`/io` affiche le compteur (total, tour courant, no-ops, hot files, top fichiers), `/ssd` lit le wear réel du disque (`smartctl` / `nvme` / `diskutil` / `Get-PhysicalDisk`). Seuils dans `.env.example` (`HARNESS_IO_WARN_MB`, `HARNESS_MAX_WRITE_MB_PER_TURN`, ...).
 
 ## Trois pièges qui font perdre des heures
 

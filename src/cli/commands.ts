@@ -7,6 +7,7 @@
 
 import type { Agent } from '../harness/agent.ts';
 import { splitSegments } from '../harness/context.ts';
+import type { IoGuard } from '../harness/io.ts';
 import {
   MODE_INFO,
   normalizeMode,
@@ -16,6 +17,7 @@ import {
 } from '../harness/permissions.ts';
 import { estimateConversationTokens } from '../harness/tokens.ts';
 import { loadPlatform } from '../harness/platform.ts';
+import { runShell } from '../harness/tools/bash.ts';
 import type { Tool } from '../harness/tools/types.ts';
 import { SessionStore } from '../harness/session.ts';
 
@@ -30,6 +32,8 @@ export type CommandContext = {
   sessionDir: string;
   /** Reference vivante : /mode la mute, l'agent la relit a chaque outil. */
   policy: PermissionPolicy;
+  /** Compteur d'écritures disque (protection SSD), alimenté par les outils. */
+  io?: IoGuard;
 };
 
 export type CommandResult = { exit?: boolean; output?: string; render?: string };
@@ -130,6 +134,58 @@ export const COMMANDS: Record<string, Handler> = {
       ctx.agent.messages.push(...system);
       if (ctx.session) await ctx.session.rewrite(ctx.agent.messages);
       return { render: 'conversation videe' };
+    },
+  },
+
+  '/io': {
+    description: 'compteur d\'écritures disque de la session (protection SSD)',
+    run: (_arg, ctx) => ({ render: ctx.io ? ctx.io.summary() : 'garde-fou I/O inactif' }),
+  },
+
+  '/ssd': {
+    description: 'santé du disque (wear, LBAs written, erreurs) via smartctl / nvme / diskutil',
+    run: async (_arg, ctx) => {
+      const pf = loadPlatform(ctx.cwd);
+      const q = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
+      let command: string;
+      if (pf.osKind === 'windows') {
+        command =
+          'powershell -NoProfile -Command "$dp = Get-PhysicalDisk; ' +
+          '$dp | Select-Object FriendlyName,MediaType,HealthStatus | Format-Table -AutoSize; ' +
+          'Get-CimInstance -Namespace root/wmi -ClassName MSFT_StorageReliabilityCounter -ErrorAction SilentlyContinue | ' +
+          'Select-Object InstanceName,Wear,Temperature,ReadErrorsTotal,WriteErrorsTotal | Format-Table -AutoSize"';
+      } else if (pf.osKind === 'mac') {
+        command =
+          'diskutil info / | grep -Ei "solid state|smart status|media error" ; ' +
+          'if command -v smartctl >/dev/null 2>&1; then smartctl -A disk0 2>/dev/null | grep -Ei "wear|percent|written|error|health"; ' +
+          'else echo "smartctl absent (brew install smartmontools)"; fi';
+      } else {
+        command =
+          `dev=$(df -P ${q(ctx.cwd)} | awk 'NR==2{print $1}'); ` +
+          'case "$dev" in /dev/nvme*) nvme smart-log "$dev" 2>/dev/null | grep -Ei "wear|percent|used|written|error|critical";; ' +
+          '/dev/*) smartctl -A "$dev" 2>/dev/null | grep -Ei "wear|percent|used|written|error" || echo "smartctl absent (apt-get install smartmontools)";; ' +
+          '*) echo "device racine: $dev";; esac';
+      }
+      const res = await runShell(command, { cwd: ctx.cwd, timeoutMs: 15_000, shell: pf.shell });
+      const all = `${res.stdout}\n${res.stderr}`;
+      const interesting = all
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && /wear|percent|used|written|error|health|smart|solid state|critical|temperature|media/i.test(l));
+      const body = interesting.length > 0 ? interesting.slice(0, 30).join('\n') : all.trim().split('\n').slice(0, 20).join('\n');
+      const wearSeen = interesting.some((l) => /wear|percent|used|written/i.test(l));
+      const note = wearSeen
+        ? ''
+        : 'note: wear / LBAs written non lisibles ici (droits insuffisants ?) — /io suit au moins les écritures du harness.';
+      return {
+        render: [
+          `disque de ${ctx.cwd} (${pf.osKind}, ${res.timedOut ? 'timeout' : `code ${res.code}`})`,
+          body || '(aucune donnée SMART lisible)',
+          note,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      };
     },
   },
 

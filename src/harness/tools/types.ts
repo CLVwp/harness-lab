@@ -8,11 +8,15 @@
 
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
+import type { IoGuard } from '../io.ts';
+
 export type ToolContext = {
   cwd: string;
   signal?: AbortSignal;
   /** Au-dela, la sortie est tronquee (sinon un `ls -R` mange tout le contexte). */
   maxOutputChars: number;
+  /** Compteur d'écritures disque : les outils write/edit le consultent et l'alimentent. */
+  io?: IoGuard;
 };
 
 export type ToolResult = {

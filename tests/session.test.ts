@@ -23,6 +23,7 @@ test('une session ecrit un fichier JSONL append-only et se relit a l identique',
   await session.appendMessage({ role: 'assistant', content: 'salut' });
   await session.recordUsage({ inputTokens: 10, outputTokens: 5 });
   await session.addNote('note libre');
+  await session.flush();
 
   const lines = (await readFile(session.file, 'utf8')).trim().split('\n');
   assert.equal(lines.length, 5);
@@ -40,6 +41,7 @@ test('une ligne JSONL corrompue est ignoree sans casser la session', async () =>
   const dir = await tempDir();
   const session = await SessionStore.create(dir, { cwd: dir, provider: 'mock', model: 'm' });
   await session.appendMessage({ role: 'user', content: 'ok' });
+  await session.flush();
   const { appendFile } = await import('node:fs/promises');
   await appendFile(session.file, '{"t":"message","m":{"role":"user","con', 'utf8');
 
@@ -86,6 +88,20 @@ test('rewrite ne stocke jamais le prompt systeme (sinon doublon au --resume)', a
     reopened.messages.map((m) => m.role),
     ['user', 'assistant'],
   );
+});
+
+test('le buffer n\'est ecrit sur disque qu\'au flush (un appendFile par flush)', async () => {
+  const dir = await tempDir();
+  const session = await SessionStore.create(dir, { cwd: dir, provider: 'mock', model: 'm' });
+  await session.appendMessage({ role: 'user', content: 'a' });
+  await session.appendMessage({ role: 'user', content: 'b' });
+  // Rien d'autre que la meta n'est encore sur disque.
+  assert.equal((await readFile(session.file, 'utf8')).trim().split('\n').length, 1);
+  await session.flush();
+  assert.equal((await readFile(session.file, 'utf8')).trim().split('\n').length, 3);
+  // Un second flush sans rien de neuf ne réécrit rien.
+  await session.flush();
+  assert.equal((await readFile(session.file, 'utf8')).trim().split('\n').length, 3);
 });
 
 test('list trie les sessions de la plus recente a la plus ancienne', async () => {

@@ -21,6 +21,12 @@ export type AppConfig = {
   sessionDir: string;
   temperature: number;
   think: boolean | undefined;
+  /** Garde-fou I/O (protection SSD) : seuils du compteur d'écritures disque. */
+  ioWarnMb: number;
+  maxWriteMbPerTurn: number;
+  ioHotWrites: number;
+  ioHotWindowMs: number;
+  maxWritesPerFilePerTurn: number;
 };
 
 export type ConfigOverrides = Partial<{
@@ -86,6 +92,11 @@ export function resolveConfig(overrides: ConfigOverrides = {}): AppConfig {
     sessionDir: env.HARNESS_SESSION_DIR ?? join(cwd, '.harness', 'sessions'),
     temperature: overrides.temperature ?? 0.2,
     think: overrides.think ?? parseThink(env.HARNESS_THINK),
+    ioWarnMb: num(env.HARNESS_IO_WARN_MB, 50),
+    maxWriteMbPerTurn: num(env.HARNESS_MAX_WRITE_MB_PER_TURN, 20),
+    ioHotWrites: num(env.HARNESS_IO_HOT_WRITES, 8),
+    ioHotWindowMs: num(env.HARNESS_IO_HOT_WINDOW_MS, 10_000),
+    maxWritesPerFilePerTurn: num(env.HARNESS_MAX_WRITES_PER_FILE_PER_TURN, 20),
   };
 }
 
