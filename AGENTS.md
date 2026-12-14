@@ -91,3 +91,7 @@ test associé n'est pas terminée.
   ligne brute : sans ça le recoupage incrémental repart de travers. Et `push`
   écrit toujours dans la dernière ligne brute, donc un bloc doit se refermer sur
   une ligne vide, sinon la suite du flux atterrit dans le diff.
+- Le rendu Markdown ne réécrit jamais le texte : `line_for` ne change que les
+  styles, la sélection et le presse-papiers lisent `wrapped`. Une fence se suit
+  par ligne brute (`Transcript::fence`, état AVANT la ligne) ; le corps d'une
+  fold n'est jamais du Markdown.

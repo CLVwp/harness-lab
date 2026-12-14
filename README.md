@@ -39,10 +39,11 @@ champ masqué. La clé reste en mémoire, en dehors de l'historique et de
 `workspace.json`. Le premier prompt effectue la requête. Pour réutiliser une
 clé au démarrage ou avec un bot planifié, exportez la variable correspondante.
 Une fois la clé saisie, le studio interroge la liste des modèles du provider
-(`GET /models`, ou `/api/tags` pour Ollama) en tâche de fond. `/model` affiche
-les modèles détectés et `/model <nom>` ouvre un onglet avec ce modèle ; F10 les
-liste aussi. Une détection qui échoue reste une notice : la session garde son
-modèle par défaut.
+(`GET /models`, ou `/api/tags` pour Ollama) en tâche de fond. `/model` ouvre la
+liste des modèles détectés : ↑/↓ pour naviguer, Entrée pour ouvrir un onglet
+avec ce modèle. `/model <nom>` va directement au modèle nommé ; F10 les liste
+aussi. Une détection qui échoue reste une notice : la session garde son modèle
+par défaut.
 
 | Profil | Modèle par défaut | Clé |
 |---|---|---|
@@ -135,6 +136,12 @@ suppression définitive. Fermez d'abord les sous-agents et terminez les tours en
 Les résultats `read_file` arrivent repliés, même à la reprise d'une session.
 Cliquez sur le titre `▸` pour afficher le contenu, puis sur `▾` pour le replier.
 **Ctrl+O** bascule le dernier bloc visible, lecture ou diff.
+
+Les réponses du modèle sont rendues en Markdown : titres, listes (cases à
+cocher comprises), citations, blocs de code, gras, italique, code inline,
+liens et séparateurs sont stylés dans le transcript. Le texte n'est jamais
+réécrit : les marqueurs restent, atténués, donc la sélection et la copie
+donnent exactement ce qui est affiché.
 
 Dans les listes F4 à F8 et F11, **Ctrl+E** prépare une modification et **Ctrl+D**
 prépare le retrait de l'élément sélectionné. Relire la commande et valider avec
@@ -303,7 +310,7 @@ entre le studio et le planificateur partageant le même `HARNESS_HOME`.
 | 9 — session | `harness::session` | JSONL append-only, reprise, journal bash |
 | 9 — espace | `harness::workspace` | projets, artefacts, hooks, workflows, cron UTC |
 | 10 — commandes | `tui::commands` | `/help /mode /tools /context /compact /clear /sessions /resume /bash /io /ssd /exit` |
-| 10 — TUI | `tui::{app,ui,transcript,clipboard}` | état, rendu, sélection au caractère, OSC 52 |
+| 10 — TUI | `tui::{app,ui,transcript,markdown,clipboard}` | état, rendu Markdown, sélection au caractère, OSC 52 |
 | 10 — entrée | crossterm | **supprimé** : plus de parseur de séquences écrit à la main |
 
 ## Architecture du crate `tui`
@@ -317,6 +324,7 @@ engine.rs      thread moteur : Agent + outils + session + approbations
 commands.rs    les `/` : elles pilotent l'agent, elles ne parlent pas au modèle
 app.rs         état (saisie, historique, sélection, scroll, approbation en attente)
 ui.rs          navigation, accueil, transcript, palette, saisie et état
+markdown.rs    rendu Markdown sans dépendance : style seul, texte intact
 transcript.rs  recoupage maison (largeur visible, sélection au caractère)
 clipboard.rs   OSC52 (base64 maison), puis clip/pbcopy en repli
 ```

@@ -320,7 +320,14 @@ fn run(
                 harness_core::types::Message::Tool { .. } => "  · ",
                 _ => "",
             };
-            let _ = out.send(Out::Line(format!("{prefix}{}\n", message.content())));
+            let line = format!("{prefix}{}\n", message.content());
+            // Une reponse du modele reprise d'une session se rend comme celle
+            // qui vient d'arriver : Markdown. Le reste garde son style brut.
+            if matches!(message, harness_core::types::Message::Assistant { .. }) {
+                let _ = out.send(Out::Text(line));
+            } else {
+                let _ = out.send(Out::Line(line));
+            }
         }
         if let Some(last) = agent
             .messages()

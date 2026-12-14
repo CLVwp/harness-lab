@@ -12,6 +12,7 @@ mod commands;
 mod complete;
 mod config;
 mod engine;
+mod markdown;
 mod perf;
 mod studio;
 mod term;

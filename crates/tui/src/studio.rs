@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PAGE_COMMANDS: [&str; 15] = [
+pub const PAGE_COMMANDS: [&str; 16] = [
     "/menu",
     "/tabs",
     "/sessions",
@@ -33,8 +33,9 @@ pub const PAGE_COMMANDS: [&str; 15] = [
     "/steps",
     "/theme",
     "/archives",
+    "/model",
 ];
-pub const PAGES: [&str; 15] = [
+pub const PAGES: [&str; 16] = [
     "Commandes",
     "Onglets",
     "Sessions",
@@ -50,6 +51,7 @@ pub const PAGES: [&str; 15] = [
     "Étapes",
     "Thèmes",
     "Archives",
+    "Modèles",
 ];
 
 pub struct Step {
@@ -414,6 +416,7 @@ impl Studio {
     fn menu(&mut self, page: usize) {
         let tab = &self.tabs[self.active];
         let root = &tab.cfg.cwd;
+        let active_model = tab.cfg.model();
         let mut entries = Vec::new();
         let mut add = |label: &str, detail: &str, command: String| {
             entries.push(Entry {
@@ -757,20 +760,47 @@ impl Studio {
                     );
                 }
             }
+            15 => {
+                let known = known_models(&self.models, tab.cfg.provider.id);
+                if known.is_empty() {
+                    add(
+                        "Détecter les modèles",
+                        if self.discovery.is_some() {
+                            "détection en cours…"
+                        } else {
+                            "interroge le provider choisi"
+                        },
+                        "/model".into(),
+                    );
+                }
+                for model in known {
+                    add(
+                        &format!("{} {model}", if *model == active_model { "●" } else { "○" }),
+                        "modèle · Entrée ouvre un onglet",
+                        format!("/model {model}"),
+                    );
+                }
+            }
             _ => unreachable!("rubrique inconnue"),
         }
+        let selected = if page == 13 {
+            THEMES
+                .iter()
+                .position(|t| t.name == self.workspace.theme)
+                .unwrap_or_default()
+        } else if page == 15 {
+            entries
+                .iter()
+                .position(|e| e.command == format!("/model {active_model}"))
+                .unwrap_or_default()
+        } else {
+            0
+        };
         self.menu = Some(Menu {
             page,
             entries,
             query: String::new(),
-            selected: if page == 13 {
-                THEMES
-                    .iter()
-                    .position(|t| t.name == self.workspace.theme)
-                    .unwrap_or_default()
-            } else {
-                0
-            },
+            selected,
         });
     }
 
@@ -1078,6 +1108,15 @@ impl Studio {
         if args.is_empty()
             && let Some(page) = PAGE_COMMANDS.iter().position(|&s| s == cmd)
         {
+            // `/model` sans argument ouvre la liste ; si elle est vide, la
+            // detection part maintenant et la liste se remplira a l'arrivee.
+            if cmd == "/model" && self.discovery.is_none() {
+                let id = self.tabs[self.active].cfg.provider.id;
+                if known_models(&self.models, id).is_empty() {
+                    let cfg = self.tabs[self.active].cfg.clone();
+                    self.discover(&cfg);
+                }
+            }
             self.menu(page);
             return Ok(());
         }
@@ -1228,35 +1267,13 @@ impl Studio {
                     return self.open(cfg, None);
                 }
             }
+            // Sans argument, la branche PAGE_COMMANDS ouvre la liste navigable ;
+            // ici il ne reste que le choix direct d'un modele.
             "/model" => {
-                let id = tab.cfg.provider.id;
-                let current = tab.cfg.model();
-                if args.is_empty() {
-                    let known: Vec<String> = known_models(&self.models, id).to_vec();
-                    let mut out = format!("modèle actif : {current}\n");
-                    if known.is_empty() {
-                        out.push_str("  détection en cours · relancer /model dans un instant\n");
-                    } else {
-                        for model in &known {
-                            let mark = if *model == current { '*' } else { ' ' };
-                            out.push_str("  ");
-                            out.push(mark);
-                            out.push_str(model);
-                            out.push('\n');
-                        }
-                        out.push_str("\n  /model <nom> ouvre un onglet avec ce modèle");
-                    }
-                    tab.app.push_line(&format!("\n{out}\n"));
-                    if known.is_empty() && self.discovery.is_none() {
-                        let cfg = tab.cfg.clone();
-                        self.discover(&cfg);
-                    }
-                } else {
-                    let mut cfg = tab.cfg.clone();
-                    cfg.provider.model = Some(args.to_string());
-                    cfg.validate_budget()?;
-                    return self.open(cfg, None);
-                }
+                let mut cfg = tab.cfg.clone();
+                cfg.provider.model = Some(args.to_string());
+                cfg.validate_budget()?;
+                return self.open(cfg, None);
             }
             "/settings" => {
                 let mut cfg = tab.cfg.clone();
@@ -1361,7 +1378,7 @@ impl Studio {
             .push_line(&format!("\n  {} · F12\n", child.title));
         child.prompt(task.into());
         self.tabs.push(child);
-        self.refresh_family();
+        self.refresh_menu(&[11, 12]);
         Ok(())
     }
 
@@ -1397,18 +1414,17 @@ impl Studio {
         });
     }
 
-    fn refresh_family(&mut self) {
-        if self
-            .menu
-            .as_ref()
-            .is_some_and(|m| matches!(m.page, 11 | 12))
-        {
-            let old = self.menu.take().unwrap();
-            self.menu(old.page);
-            let menu = self.menu.as_mut().unwrap();
-            menu.query = old.query;
-            menu.selected = old.selected.min(menu.filtered().count().saturating_sub(1));
+    /// Reconstruit la rubrique ouverte quand son contenu vient de changer, en
+    /// gardant la recherche et la sélection de l'utilisateur.
+    fn refresh_menu(&mut self, pages: &[usize]) {
+        if !self.menu.as_ref().is_some_and(|m| pages.contains(&m.page)) {
+            return;
         }
+        let old = self.menu.take().unwrap();
+        self.menu(old.page);
+        let menu = self.menu.as_mut().unwrap();
+        menu.query = old.query;
+        menu.selected = old.selected.min(menu.filtered().count().saturating_sub(1));
     }
 
     fn report(&mut self, i: usize, reason: StopReason) {
@@ -1430,7 +1446,7 @@ impl Studio {
                 .app
                 .push_line(&format!("\n  {title}\n{}\n", result.content));
         }
-        self.refresh_family();
+        self.refresh_menu(&[11, 12]);
     }
 
     fn run(&mut self, index: usize, name: &str, input: &str) -> Result<(), String> {
@@ -1620,6 +1636,7 @@ impl Studio {
                 self.discovery = None;
                 let count = models.len();
                 self.store_models(id, models);
+                self.refresh_menu(&[15]);
                 self.tabs[self.active]
                     .app
                     .set_notice(format!("{count} modèle(s) détecté(s) · /model"));
@@ -1660,7 +1677,7 @@ impl Studio {
                     continue;
                 }
                 if !text.is_empty() {
-                    tab.app.push_line(&text);
+                    tab.app.push_markdown(&text);
                     text.clear();
                 }
                 match message {
@@ -1749,7 +1766,7 @@ impl Studio {
                             }
                         }
                         if i == self.active && self.menu.as_ref().is_some_and(|m| m.page == 12) {
-                            self.refresh_family();
+                            self.refresh_menu(&[11, 12]);
                         }
                     }
                     Out::Exit => {
@@ -1771,7 +1788,7 @@ impl Studio {
             }
             let app = &mut self.tabs[i].app;
             if !text.is_empty() {
-                app.push_line(&text);
+                app.push_markdown(&text);
             }
             dirty |= app.tick();
         }
@@ -2252,10 +2269,13 @@ mod tests {
         let root = s.tabs[0].cfg.cwd.clone();
         s.store_models(ProviderId::Mock, vec!["mock-1".into(), "mock-2".into()]);
         s.dispatch("/model").unwrap();
-        let listing = s.tabs[0].app.transcript.lines().join("\n");
-        assert!(listing.contains("mock-1"), "{listing}");
-        assert!(listing.contains("mock-2"), "{listing}");
-        s.dispatch("/model mock-2").unwrap();
+        let menu = s.menu.as_ref().expect("liste des modeles");
+        assert_eq!(menu.page, 15);
+        let labels: Vec<&str> = menu.filtered().map(|e| e.label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("mock-1")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("mock-2")), "{labels:?}");
+        s.menu.as_mut().unwrap().selected = 1;
+        s.choose();
         assert_eq!(s.tabs[1].cfg.model(), "mock-2");
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
@@ -2265,8 +2285,8 @@ mod tests {
     fn une_detection_en_tache_de_fond_remplit_le_cache() {
         let mut s = setup("detect");
         let root = s.tabs[0].cfg.cwd.clone();
-        let cfg = s.tabs[0].cfg.clone();
-        s.discover(&cfg);
+        s.dispatch("/model").unwrap();
+        assert_eq!(s.menu.as_ref().unwrap().page, 15);
         let start = Instant::now();
         while known_models(&s.models, ProviderId::Mock).is_empty() {
             s.drain();
@@ -2281,6 +2301,15 @@ mod tests {
                 .first()
                 .map(String::as_str),
             Some("mock-1")
+        );
+        // La rubrique ouverte se remplit toute seule, sans la refermer.
+        assert!(
+            s.menu
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.command == "/model mock-1")
         );
         drop(s);
         std::fs::remove_dir_all(root).unwrap();

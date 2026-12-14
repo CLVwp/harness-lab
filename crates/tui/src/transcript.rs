@@ -54,6 +54,14 @@ impl Fold {
 #[derive(Debug, Default)]
 pub struct Transcript {
     raw: Vec<String>,
+    /// Une entree par ligne brute : vient-elle d'une reponse du modele ? Seules
+    /// celles-la passent par le rendu Markdown ; un diff ou une sortie d'outil
+    /// garde son style de prefixe.
+    md: Vec<bool>,
+    /// Etat de fence AVANT chaque ligne brute : `true` = on est dans un bloc de
+    /// code. L'etat APRES la ligne se deduit de son contenu, donc une ligne qui
+    /// grandit n'invalide jamais celles qui la precedent.
+    fence: Vec<bool>,
     wrapped: Vec<String>,
     /// `starts[i]` = index, dans `wrapped`, de la premiere ligne d'ecran de la
     /// ligne brute `i`. C'est le seul etat supplementaire dont on a besoin pour
@@ -64,6 +72,10 @@ pub struct Transcript {
     /// resume, sinon `None`. C'est ce qui permet au clic de tomber juste sans
     /// remonter du ecran vers le transcript a la main.
     fold_row: Vec<Option<usize>>,
+    /// Une entree par ligne d'ecran : Markdown ? bloc de code ? Le repli peut
+    /// couper une ligne brute en plusieurs, l'info doit suivre chaque morceau.
+    row_md: Vec<bool>,
+    row_code: Vec<bool>,
     folds: Vec<Fold>,
     width: usize,
 }
@@ -72,9 +84,13 @@ impl Transcript {
     pub fn new(width: usize) -> Self {
         let mut t = Self {
             raw: vec![String::new()],
+            md: vec![false],
+            fence: vec![false],
             wrapped: Vec::new(),
             starts: vec![0],
             fold_row: Vec::new(),
+            row_md: Vec::new(),
+            row_code: Vec::new(),
             folds: Vec::new(),
             width: width.max(1),
         };
@@ -90,7 +106,39 @@ impl Transcript {
     pub fn push(&mut self, text: &str) {
         let first = self.raw.len().saturating_sub(1);
         self.append_raw(text);
+        self.refresh_fence(first);
         self.rewrap_from(first);
+    }
+
+    /// Ajoute du texte de reponse du modele : ses lignes passent par le rendu
+    /// Markdown. Le texte, lui, reste intact — c'est ce qui garde la selection
+    /// au caractere et le presse-papiers fideles.
+    pub fn push_markdown(&mut self, text: &str) {
+        let first = self.raw.len().saturating_sub(1);
+        self.append_raw(text);
+        if let Some(lines) = self.md.get_mut(first..) {
+            lines.fill(true);
+        }
+        // La derniere ligne brute est celle qu'on est en train d'ecrire : si
+        // elle est vide, le prochain message (outil, systeme) lui appartient.
+        // La marquer maintenant donnerait le rendu Markdown a une ligne d'outil.
+        if self.raw.last().is_some_and(String::is_empty)
+            && let Some(last) = self.md.last_mut()
+        {
+            *last = false;
+        }
+        self.refresh_fence(first);
+        self.rewrap_from(first);
+    }
+
+    /// Recalcule l'etat de fence a partir de `from`. Seules les lignes
+    /// Markdown comptent : un bloc de code cite dans un diff ou un fichier lu
+    /// ne doit pas laisser la fence ouverte pour le reste du transcript.
+    fn refresh_fence(&mut self, from: usize) {
+        for i in from + 1..self.raw.len() {
+            self.fence[i] =
+                self.fence[i - 1] ^ (self.md[i - 1] && crate::markdown::is_fence(&self.raw[i - 1]));
+        }
     }
 
     fn append_raw(&mut self, text: &str) {
@@ -115,7 +163,11 @@ impl Transcript {
         {
             last.push_str(head);
         }
-        self.raw.extend(parts.map(str::to_string));
+        for part in parts {
+            self.raw.push(part.to_string());
+            self.md.push(false);
+            self.fence.push(false);
+        }
     }
 
     pub fn set_width(&mut self, width: usize) {
@@ -151,9 +203,10 @@ impl Transcript {
         // dans la DERNIERE ligne brute : si elle appartient au bloc, le texte
         // qui suit la modification atterrit dans le diff.
         if !self.raw.last().is_some_and(String::is_empty) {
-            self.raw.push(String::new());
+            self.append_raw("\n");
         }
         let to = self.raw.len() - 1;
+        self.refresh_fence(from);
         if to > from {
             self.folds.push(Fold {
                 from,
@@ -190,6 +243,16 @@ impl Transcript {
 
     pub fn lines(&self) -> &[String] {
         &self.wrapped
+    }
+
+    /// La ligne d'ecran vient-elle d'une reponse du modele (rendu Markdown) ?
+    pub fn markdown(&self, row: usize) -> bool {
+        self.row_md.get(row).copied().unwrap_or(false)
+    }
+
+    /// La ligne d'ecran appartient-elle a un bloc de code ouvert ?
+    pub fn code(&self, row: usize) -> bool {
+        self.row_code.get(row).copied().unwrap_or(false)
     }
 
     pub fn len(&self) -> usize {
@@ -242,6 +305,8 @@ impl Transcript {
         let keep = self.starts.get(from).copied().unwrap_or(0);
         self.wrapped.truncate(keep);
         self.fold_row.truncate(keep);
+        self.row_md.truncate(keep);
+        self.row_code.truncate(keep);
         self.starts.truncate(from);
         // Un bloc replie tient en UNE ligne d'ecran : `starts` doit quand meme
         // garder une entree par ligne brute, sinon les indices glissent et le
@@ -258,11 +323,17 @@ impl Transcript {
                 let anchor = self.wrapped.len();
                 self.wrapped.push(summary);
                 self.fold_row.push(Some(id));
+                self.row_md.push(false);
+                self.row_code.push(false);
                 for raw in row..to.min(self.raw.len()) {
                     if open {
                         self.starts.push(self.wrapped.len());
                         wrap_line(&self.raw[raw], self.width, &mut self.wrapped);
                         self.fold_row.resize(self.wrapped.len(), None);
+                        // Le corps d'une fold est du fichier ou du diff : il
+                        // garde son style de prefixe, jamais du Markdown.
+                        self.row_md.resize(self.wrapped.len(), false);
+                        self.row_code.resize(self.wrapped.len(), false);
                     } else {
                         self.starts.push(anchor);
                     }
@@ -274,6 +345,11 @@ impl Transcript {
             self.starts.push(self.wrapped.len());
             wrap_line(&self.raw[row], self.width, &mut self.wrapped);
             self.fold_row.resize(self.wrapped.len(), None);
+            let md = self.md.get(row).copied().unwrap_or(false);
+            let code = self.fence.get(row).copied().unwrap_or(false)
+                || crate::markdown::is_fence(&self.raw[row]);
+            self.row_md.resize(self.wrapped.len(), md);
+            self.row_code.resize(self.wrapped.len(), code);
             row += 1;
         }
     }
@@ -527,5 +603,77 @@ mod tests {
                 .any(|l| l == "apr\u{00E8}s" || l == "apres"),
             "le recoupage a la nouvelle largeur respecte le bloc"
         );
+    }
+
+    #[test]
+    fn une_fence_suit_les_poussees_incrementales_et_le_recoupage() {
+        let mut t = Transcript::new(80);
+        t.push("systeme\n");
+        t.push_markdown("```rust\nlet a = 1;\n");
+        t.push_markdown("```\napres\n");
+        // 0 systeme · 1 fence · 2 corps · 3 fence · 4 apres · 5 vide
+        assert!(!t.code(0), "hors bloc de code");
+        assert!(t.code(1) && t.code(2) && t.code(3), "fence et corps");
+        assert!(!t.code(4), "la fence fermante referme le bloc");
+        assert!(!t.markdown(0), "une sortie systeme n'est pas du Markdown");
+        assert!(t.markdown(4));
+        // Le recoupage a une largeur plus etroite garde l'etat de chaque ligne
+        // brute, meme quand elle occupe maintenant plusieurs lignes d'ecran.
+        t.set_width(5);
+        assert!(!t.code(t.screen_line(0)));
+        assert!(t.code(t.screen_line(1)));
+        assert!(t.code(t.screen_line(3)));
+        assert!(!t.code(t.screen_line(4)));
+    }
+
+    #[test]
+    fn une_ligne_d_outil_apres_une_reponse_n_est_pas_du_markdown() {
+        let mut t = Transcript::new(40);
+        t.push_markdown("reponse\n");
+        t.push("  \u{2713} outil \u{00B7} 3 ms\n");
+        assert!(t.markdown(0));
+        assert!(
+            !t.markdown(1),
+            "la ligne d'outil garde son style de prefixe : {:?}",
+            t.lines()
+        );
+    }
+
+    #[test]
+    fn une_fence_dans_un_bloc_non_markdown_ne_fuit_pas() {
+        let mut t = Transcript::new(40);
+        // Un fichier lu qui contient une fence non fermee ne doit pas laisser
+        // le reste du transcript en mode code.
+        t.push_read("read_file \u{00B7} a.md".into(), "```\ncode\n");
+        t.push_markdown("reponse\n");
+        let row = t
+            .lines()
+            .iter()
+            .position(|l| l == "reponse")
+            .expect("la reponse est visible");
+        assert!(!t.code(row), "la fence du fichier ne compte pas");
+    }
+
+    #[test]
+    fn le_corps_d_une_fold_n_est_jamais_du_markdown() {
+        let mut t = Transcript::new(40);
+        t.push_markdown("avant\n");
+        t.push_read(
+            "read_file \u{00B7} a.rs".into(),
+            "```\n**pas du gras**\n```",
+        );
+        let summary = t
+            .lines()
+            .iter()
+            .position(|l| l.starts_with('\u{25B8}'))
+            .expect("resume de fold");
+        assert!(!t.markdown(summary) && !t.code(summary));
+        assert!(t.toggle_at(summary));
+        for row in 0..t.len() {
+            if t.lines()[row] != "avant" {
+                assert!(!t.markdown(row), "ligne {row} : {:?}", t.lines()[row]);
+                assert!(!t.code(row), "ligne {row} : {:?}", t.lines()[row]);
+            }
+        }
     }
 }

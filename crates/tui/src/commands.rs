@@ -90,7 +90,7 @@ pub const COMMANDS: [(&str, &str); 31] = [
     ("/menu", "explorer · Ctrl+K"),
     ("/settings", "réglages · F9 · Shift+Tab pour le mode"),
     ("/providers [nom] [modèle]", "connexion et modèle · F10"),
-    ("/model [nom]", "lister ou changer le modèle de la session"),
+    ("/model [nom]", "liste des modèles · choisir et ouvrir"),
     ("/skill [set|run|rm]", "instructions réutilisables · F11"),
     ("/subagent [mode] [mission]", "déléguer ou naviguer · F12"),
     (

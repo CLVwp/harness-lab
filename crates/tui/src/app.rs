@@ -170,6 +170,12 @@ impl App {
         self.transcript.push(text);
     }
 
+    /// Texte de reponse du modele : meme contrat que `push_line`, mais le
+    /// rendu Markdown s'applique. Le texte source reste intact.
+    pub fn push_markdown(&mut self, text: &str) {
+        self.transcript.push_markdown(text);
+    }
+
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
         self.anchor = None;

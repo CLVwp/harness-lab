@@ -5,7 +5,7 @@
 //! taille, donc `Paragraph` n'a rien a replier — une ligne d'ecran est une
 //! ligne de transcript, ce qui rend la selection exacte.
 
-use crate::app::App;
+use crate::app::{App, Selection};
 use crate::complete::Kind;
 use crate::studio::{PAGES, Studio};
 use crate::theme::Theme;
@@ -538,6 +538,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             2 => "Entrée Ouvrir   Ctrl+A Archiver   Ctrl+D Supprimer   Esc",
             13 => "↑↓ Aperçu   Entrée Appliquer   Esc Annuler",
             14 => "Entrée Restaurer   Ctrl+D Supprimer   Esc",
+            15 => "↑↓ Modèle   Entrée Ouvrir   Esc",
             4 => "↔ Pages  Ctrl+U Utiliser  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
             3..=7 | 10 => "↔ Pages  Entrée  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
             _ => "↔ Rubriques   ↑↓ Choisir   Entrée   Esc",
@@ -808,39 +809,64 @@ fn prefix_style(text: &str, theme: &Theme) -> Style {
     }
 }
 
-/// Une ligne d'ecran : sa couleur de prefixe, plus la selection par-dessus.
-/// Un fragment surligne l'est au CARACTERE : la selection n'est pas la ligne.
+/// Une ligne d'ecran : son style de prefixe ou son rendu Markdown, plus la
+/// selection par-dessus. Un fragment surligne l'est au CARACTERE : la selection
+/// n'est pas la ligne.
 fn line_for(app: &App, row: usize, text: &str, theme: &Theme) -> Line<'static> {
-    let base = prefix_style(text, theme);
-    let Some(sel) = app.selection else {
-        return Line::styled(text.to_string(), base);
+    let spans = if app.transcript.markdown(row) {
+        crate::markdown::spans(text, app.transcript.code(row), theme)
+    } else {
+        vec![Span::styled(text.to_string(), prefix_style(text, theme))]
     };
+    match app.selection {
+        Some(sel) => Line::from(selected(spans, row, sel)),
+        None => Line::from(spans),
+    }
+}
+
+/// Inverse exactement les caracteres de la selection, en decoupant les spans
+/// existants : le style Markdown de la ligne reste, la selection s'ajoute.
+fn selected(spans: Vec<Span<'static>>, row: usize, sel: Selection) -> Vec<Span<'static>> {
     let (a, b) = if sel.from <= sel.to {
         (sel.from, sel.to)
     } else {
         (sel.to, sel.from)
     };
     if row < a.0 || row > b.0 {
-        return Line::styled(text.to_string(), base);
+        return spans;
     }
-    let chars: Vec<char> = text.chars().collect();
-    let start = if row == a.0 { a.1.min(chars.len()) } else { 0 };
-    let end = if row == b.0 {
-        (b.1 + 1).min(chars.len())
-    } else {
-        chars.len()
-    };
-    if end <= start {
-        return Line::styled(text.to_string(), base);
+    let start = if row == a.0 { a.1 } else { 0 };
+    let end = if row == b.0 { b.1 + 1 } else { usize::MAX };
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for span in spans {
+        let len = span.content.chars().count();
+        let from = start.saturating_sub(offset).min(len);
+        let to = end.saturating_sub(offset).min(len);
+        if from >= to {
+            out.push(span);
+        } else {
+            let chars: Vec<char> = span.content.chars().collect();
+            if from > 0 {
+                out.push(Span::styled(
+                    chars[..from].iter().collect::<String>(),
+                    span.style,
+                ));
+            }
+            out.push(Span::styled(
+                chars[from..to].iter().collect::<String>(),
+                span.style.add_modifier(Modifier::REVERSED),
+            ));
+            if to < len {
+                out.push(Span::styled(
+                    chars[to..].iter().collect::<String>(),
+                    span.style,
+                ));
+            }
+        }
+        offset += len;
     }
-    Line::from(vec![
-        Span::styled(chars[..start].iter().collect::<String>(), base),
-        Span::styled(
-            chars[start..end].iter().collect::<String>(),
-            base.add_modifier(Modifier::REVERSED),
-        ),
-        Span::styled(chars[end..].iter().collect::<String>(), base),
-    ])
+    out
 }
 
 #[cfg(test)]
@@ -938,6 +964,39 @@ mod tests {
             .map(|x| buffer[(x, 0)].symbol().to_string())
             .collect();
         assert_eq!(reversed, "beta", "seul le fragment selectionne est inverse");
+    }
+
+    #[test]
+    fn une_reponse_markdown_garde_son_style_sous_la_selection() {
+        let mut app = App::new(60, 4);
+        app.push_markdown("du **gras** et `code`\n");
+        // « gras » : colonnes 5 a 8, marqueurs compris autour.
+        app.selection = Some(Selection {
+            from: (0, 5),
+            to: (0, 8),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(60, 4)).expect("terminal de test");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("rendu");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..24)
+            .map(|x| buffer[(x, 0)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        assert_eq!(text, "du **gras** et `code`", "le texte n'est pas reecrit");
+        for x in 5..9 {
+            let cell = &buffer[(x, 0)];
+            assert!(cell.modifier.contains(Modifier::BOLD), "gras en {x}");
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED),
+                "selection en {x}"
+            );
+        }
+        // Le code inline prend la couleur dediee, sans gras.
+        let code = (14..18)
+            .find(|x| buffer[(*x, 0)].symbol() == "c")
+            .expect("le code est la");
+        assert_eq!(buffer[(code, 0)].fg, crate::theme::THEMES[0].hunk);
     }
 
     fn key(c: char) -> ratatui::crossterm::event::KeyEvent {
