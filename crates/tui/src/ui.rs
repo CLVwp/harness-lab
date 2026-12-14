@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 
 const ACCENT: Color = Color::Rgb(216, 178, 106);
 const MUTED: Color = Color::Rgb(150, 150, 150);
@@ -52,45 +52,47 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[0]);
 
-    // --- Ligne de saisie : le curseur est place a la colonne du caractere.
-    // Pendant une approbation, la ligne montre la question et oui/non : la
-    // saisie reprend apres la reponse.
-    // Deux colonnes sont prises par le chevron : c'est la place qui reste pour
-    // le texte, et c'est elle qui decide du defilement horizontal.
+    // --- Ligne de saisie. Deux colonnes sont prises par le chevron : c'est la
+    // place qui reste pour le texte, et c'est elle qui decide du defilement
+    // horizontal. Pendant une approbation elle n'accepte rien : elle annonce
+    // les touches, et la question vit dans la barre d'etat. La peindre aux deux
+    // endroits doublait le texte le plus long de l'ecran, justement celui qu'on
+    // doit lire avant d'autoriser un outil.
     let (visible, offset) = app.input_window((chunks[1].width as usize).saturating_sub(2));
-    let prompt = match &app.pending {
-        Some(question) => Line::from(vec![
-            Span::styled("?", accent()),
-            Span::styled(
-                format!(" {} ", question.trim()),
-                Style::default().fg(Color::Rgb(230, 230, 230)),
-            ),
-            Span::styled("[y/n]", Style::default().fg(Color::Rgb(120, 200, 120))),
-        ]),
-        None => Line::from(vec![
-            Span::styled("\u{203A} ", accent()),
-            Span::raw(visible),
-        ]),
-    };
-    frame.render_widget(Paragraph::new(prompt), chunks[1]);
-    let col = chunks[1]
-        .x
-        .saturating_add(2)
-        .saturating_add(if app.pending.is_some() {
-            0
-        } else {
-            // `try_from` : la position est un `usize`, la geometrie un `u16`.
-            // Saturer envoie le curseur au bord droit, ce que fait deja le
-            // `min` juste apres ; tronquer le ferait sauter au bord gauche.
-            u16::try_from(app.cursor - offset).unwrap_or(u16::MAX)
-        });
-    frame.set_cursor_position(Position::new(
-        col.min(chunks[1].right().saturating_sub(1)),
-        chunks[1].y,
-    ));
+    match &app.pending {
+        Some(_) => frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("\u{203A} ", muted()),
+                Span::styled(
+                    "y = autoriser \u{00B7} n = refuser",
+                    Style::default().fg(Color::Rgb(120, 200, 120)),
+                ),
+            ])),
+            chunks[1],
+        ),
+        None => {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("\u{203A} ", accent()),
+                    Span::raw(visible),
+                ])),
+                chunks[1],
+            );
+            // Le curseur suit la saisie. Pendant une approbation il n'y a rien
+            // a taper : pas de caret, sinon il clignote sur une invite qui ne
+            // prend pas de texte.
+            let col = chunks[1]
+                .x
+                .saturating_add(2)
+                .saturating_add(u16::try_from(app.cursor - offset).unwrap_or(u16::MAX))
+                .min(chunks[1].right().saturating_sub(1));
+            frame.set_cursor_position(Position::new(col, chunks[1].y));
+        }
+    }
 
-    // --- Barre d'etat. Pendant une approbation elle prend DEUX lignes (la
-    // question peut etre longue) et rappelle les touches utiles.
+    // --- Barre d'etat. Pendant une approbation elle prend DEUX lignes, et
+    // c'est la question qui les occupe : `wrap` la replie au lieu de la couper
+    // au bord droit, ou l'utilisateur autoriserait ce qu'il ne voit pas.
     let mut segments: Vec<Span> = vec![Span::styled(app.status.clone(), accent())];
     if app.scroll > 0 {
         segments.push(Span::styled(
@@ -104,16 +106,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(notice) = app.notice_text() {
         segments.push(Span::styled(format!("\u{00B7} {notice}"), accent()));
     }
-    let status = if let Some(question) = &app.pending {
-        format!("? {question}\n  y = autoriser \u{00B7} n = refuser")
-    } else {
-        segments
+    let status = match &app.pending {
+        Some(question) => format!("? {question}"),
+        None => segments
             .iter()
             .map(|span| span.content.as_ref())
-            .collect::<String>()
+            .collect::<String>(),
     };
     frame.render_widget(
-        Paragraph::new(status).style(Style::default().bg(Color::Rgb(38, 38, 38))),
+        Paragraph::new(status)
+            .style(Style::default().bg(Color::Rgb(38, 38, 38)))
+            .wrap(Wrap { trim: true }),
         chunks[2],
     );
 }
@@ -210,6 +213,23 @@ mod tests {
         assert_eq!(
             input, "\u{203A} 56789",
             "la fin de la saisie reste visible, avec le curseur dedans"
+        );
+    }
+
+    #[test]
+    fn la_question_d_approbation_n_est_peinte_qu_une_fois() {
+        let mut app = App::new(40, 4);
+        app.push_line("BANNIERE\n");
+        app.pending = Some("bash rm -rf /tmp/x".into());
+        let frame = render(&mut app, 40, 6);
+        assert_eq!(
+            frame.matches("bash rm -rf /tmp/x").count(),
+            1,
+            "la question est dans la barre d'etat, et une seule fois :\n{frame}"
+        );
+        assert!(
+            frame.contains("y = autoriser"),
+            "les touches sont sur la ligne de saisie :\n{frame}"
         );
     }
 
