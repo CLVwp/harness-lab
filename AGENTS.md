@@ -35,7 +35,7 @@ README) : ne pas la réintroduire ici.
 ## Vérifications obligatoires
 
 ```bash
-cargo test                 # 97 tests, hors ligne, provider mock
+cargo test                 # tous les tests, hors ligne, provider mock
 cargo clippy --all-targets # 0 warning attendu
 cargo fmt --check
 ```
@@ -55,3 +55,12 @@ test associé n'est pas terminée.
   silence à la relecture).
 - Le `delta` SSE peut manquer entièrement (chunk d'usage seul) : un chunk
   illisible est ignoré, jamais fatal.
+- Toute sortie de la TUI passe par `term::restore()` : `Show`, `Clear`,
+  `ResetColor`, `LeaveAlternateScreen`, et le mode brut en dernier. Oublier
+  `Show` laisse le shell sans curseur ; écrire la trace de panique dans l'écran
+  alternatif l'efface avec lui. `RESTORED` évite que le hook de panique et le
+  `Drop` du garde restaurent deux fois — le second passage effacerait le message
+  du premier.
+- Après un retour de focus (`Event::FocusGained`) ou un redimensionnement, on
+  appelle `terminal.clear()` : le cache de ratatui croit savoir ce qui est à
+  l'écran, et c'est faux.
