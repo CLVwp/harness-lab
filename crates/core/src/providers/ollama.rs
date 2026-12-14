@@ -282,6 +282,36 @@ impl Provider for OllamaProvider {
     }
 }
 
+/// Noms de modeles lus dans `GET /api/tags` (`models[].name`, ou `model`).
+pub fn parse_models(value: &Value) -> Vec<String> {
+    let mut models = Vec::new();
+    let Some(items) = value.get("models").and_then(Value::as_array) else {
+        return models;
+    };
+    for item in items {
+        if let Some(name) = item
+            .get("name")
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+        {
+            models.push(name.to_string());
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// Modeles installes sur le serveur Ollama (`GET /api/tags`).
+pub fn list_models(base_url: &str) -> Result<Vec<String>, ProviderError> {
+    let value = crate::providers::http::get_json(
+        &format!("{}/api/tags", base_url.trim_end_matches('/')),
+        &[],
+        10_000,
+    )?;
+    Ok(parse_models(&value))
+}
+
 /// Erreur de transport : on la classe comme `network` (reessayable).
 pub fn network_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new(message, ErrorKind::Network)
@@ -400,5 +430,18 @@ mod tests {
                 stop_reason: StopReason::ToolCalls
             }
         );
+    }
+
+    #[test]
+    fn les_modeles_installes_sont_lus_dans_models_name() {
+        let value = serde_json::json!({
+            "models": [
+                {"name": "qwen3.5:9b", "size": 1},
+                {"name": "llama3:latest"},
+                {"name": "qwen3.5:9b"}
+            ]
+        });
+        assert_eq!(parse_models(&value), vec!["llama3:latest", "qwen3.5:9b"]);
+        assert!(parse_models(&serde_json::json!({"error": "boom"})).is_empty());
     }
 }

@@ -106,9 +106,8 @@ impl Completer {
         }
         let prefix: String = input[start + 1..cursor].iter().collect();
         match head {
-            '/' if start == 0 => Some(Palette {
-                kind: Kind::Slash,
-                items: commands
+            '/' if start == 0 => {
+                let mut items: Vec<(String, String)> = commands
                     .iter()
                     .filter(|(usage, _)| {
                         let name = usage.trim_start_matches('/');
@@ -121,11 +120,17 @@ impl Completer {
                             (*description).to_string(),
                         )
                     })
-                    .collect(),
-                selected: 0,
-                first: 0,
-                start,
-            }),
+                    .collect();
+                // Le plus court d'abord : `/mode` avant `/model` pour « /mo ».
+                items.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+                Some(Palette {
+                    kind: Kind::Slash,
+                    items,
+                    selected: 0,
+                    first: 0,
+                    start,
+                })
+            }
             '@' => {
                 let needle = prefix.to_lowercase();
                 let items: Vec<(String, String)> = self

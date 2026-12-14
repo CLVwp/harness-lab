@@ -387,6 +387,43 @@ pub fn post_streaming_with_headers(
     crate::providers::http::post_streaming_with(url, body, headers, idle_timeout_ms, on_line)
 }
 
+/// Noms de modeles lus dans une reponse `GET /models`. La spec OpenAI renvoie
+/// `data[].id` ; certains compatibles repondent `models[].id` ou `name`.
+pub fn parse_models(value: &Value) -> Vec<String> {
+    let mut models = Vec::new();
+    for key in ["data", "models"] {
+        let Some(items) = value.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if let Some(name) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            {
+                models.push(name.to_string());
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// Modeles annonces par une API compatible OpenAI (`GET /models`).
+pub fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, ProviderError> {
+    let mut headers = Vec::new();
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        headers.push(("authorization".to_string(), format!("Bearer {key}")));
+    }
+    let value = crate::providers::http::get_json(
+        &format!("{}/models", base_url.trim_end_matches('/')),
+        &headers,
+        10_000,
+    )?;
+    Ok(parse_models(&value))
+}
+
 /// Erreur de transport : classe `network` (reessayable par le harness).
 pub fn network_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new(message, ErrorKind::Network)
@@ -521,5 +558,15 @@ mod tests {
         assert!(
             matches!(&events[0], ProviderEvent::ToolCallStart { index: 2, id, .. } if id == "call_2")
         );
+    }
+
+    #[test]
+    fn les_modeles_sont_lus_en_data_ou_models_sans_doublon() {
+        let value = serde_json::json!({
+            "data": [{"id": "gpt-4o"}, {"id": "b"}, {"id": "gpt-4o"}],
+            "models": [{"name": "local"}]
+        });
+        assert_eq!(parse_models(&value), vec!["b", "gpt-4o", "local"]);
+        assert!(parse_models(&serde_json::json!({})).is_empty());
     }
 }

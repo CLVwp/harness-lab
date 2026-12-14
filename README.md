@@ -38,6 +38,11 @@ Dans **F10**, sélectionnez un profil. Si sa clé manque, le studio ouvre un
 champ masqué. La clé reste en mémoire, en dehors de l'historique et de
 `workspace.json`. Le premier prompt effectue la requête. Pour réutiliser une
 clé au démarrage ou avec un bot planifié, exportez la variable correspondante.
+Une fois la clé saisie, le studio interroge la liste des modèles du provider
+(`GET /models`, ou `/api/tags` pour Ollama) en tâche de fond. `/model` affiche
+les modèles détectés et `/model <nom>` ouvre un onglet avec ce modèle ; F10 les
+liste aussi. Une détection qui échoue reste une notice : la session garde son
+modèle par défaut.
 
 | Profil | Modèle par défaut | Clé |
 |---|---|---|
@@ -51,8 +56,9 @@ clé au démarrage ou avec un bot planifié, exportez la variable correspondante
 
 Ollama utilise `/api/chat`. Les profils distants utilisent Chat Completions
 en streaming, dont la [couche de compatibilité Anthropic](https://platform.claude.com/docs/en/api/openai-sdk).
-Pour un modèle précis, utilisez `/providers mistral mistral-large-latest`,
-`--model` ou `MISTRAL_MODEL`. Chaque profil accepte aussi son propre
+Pour un modèle précis, utilisez `/model mistral-large-latest`,
+`/providers mistral mistral-large-latest`, `--model` ou `MISTRAL_MODEL`.
+Chaque profil accepte aussi son propre
 `<PROFIL>_BASE_URL`. Choisissez un modèle qui prend en charge les outils.
 
 Variables utiles : `HARNESS_PROVIDER`, `HARNESS_MODEL`,
@@ -94,7 +100,7 @@ utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ou
 | F7 ou `/hook` | Réactions aux événements |
 | F8 ou `/bot` | Exécution, suspension et activation des bots |
 | F9 ou `/settings` | Thème, permissions, modèle, limites de contexte, d'étapes et de sortie des outils |
-| F10 ou `/providers` | Choisir le fournisseur et ouvrir une session |
+| F10 ou `/providers` | Choisir le fournisseur, détecter ses modèles et ouvrir une session |
 | F11 ou `/skill` | Créer, modifier ou lancer des instructions réutilisables |
 | F12 ou `/subagent` | Déléguer une mission et naviguer entre parent et enfants |
 | Alt+↑/↓ ou `/steps` | Parcourir les étapes exécutées dans l'onglet, sans les relancer |
@@ -102,7 +108,8 @@ utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ou
 **Maj+Tab** change les permissions de l'onglet au repos. Le mode apparaît
 dans l'en-tête : `read-only` (lecture), `default` (écritures et shell sur
 approbation), `accept` (éditions autorisées), `auto` (approbations limitées
-aux opérations sensibles). Les bots et sous-agents restent en lecture seule.
+aux opérations sensibles). Les bots restent en lecture seule ; un sous-agent
+démarre en lecture seule et n'obtient un autre mode qu'après votre confirmation.
 Les autres réglages ouvrent un nouvel onglet : `/settings steps 12`,
 `/settings budget 24000`, `/settings output 10000` (caractères par outil).
 Ils s'appliquent à cette session et à celles créées depuis celle-ci.
@@ -184,6 +191,13 @@ transcript. Le modèle peut aussi appeler l'outil `subagent` en TUI : il reçoit
 alors le rapport comme résultat d'outil pour poursuivre son travail. F12 montre
 la progression et permet de rejoindre un enfant ou son parent. Les enfants
 ne délèguent pas et ne déclenchent pas les automatismes du projet.
+
+Par défaut, l'enfant est en **lecture seule**. `/subagent accept <mission>`
+(ou `default`, `auto`, `inherit`) lui donne un autre mode, choisi par vous.
+Quand c'est le modèle qui demande un mode plus large, le studio affiche une
+confirmation y/n dans la session parente : même en mode `auto`, un sous-agent
+n'obtient aucune permission supplémentaire sans votre accord. Un refus revient
+au modèle comme erreur d'outil. L'enfant ne peut pas élargir son mode lui-même.
 
 ### Workflows, hooks et bots
 

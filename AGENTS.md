@@ -31,9 +31,11 @@ README) : ne pas la réintroduire ici.
 - **Studio** : `studio.rs` orchestre les onglets et les événements. `ui.rs`
   dessine et enregistre les cibles souris. Pour une commande, synchroniser
   `COMMANDS`, la page éventuelle (`PAGES`, `PAGE_COMMANDS`), l'aide et le README.
-- **Délégation** : bots et sous-agents en lecture seule, sans outil `subagent`.
-  Le moteur parent attend sa réponse hors du rendu. Tester succès, interruption,
-  fermeture et navigation quand les indices d'onglets changent.
+- **Délégation** : bots en lecture seule ; sous-agents en lecture seule par
+  défaut, sans outil `subagent`. Un autre mode n'est accordé que par une
+  confirmation explicite de l'utilisateur dans la session parente, même en
+  mode auto. Le moteur parent attend sa réponse hors du rendu. Tester succès,
+  interruption, fermeture et navigation quand les indices d'onglets changent.
 - **Profils** : modèles et URL par défaut dans `core::providers`. Ne jamais
   réutiliser la clé d'un autre profil, ni mettre de clé dans le transcript,
   l'historique de saisie, `workspace.json` ou les traces de débogage.

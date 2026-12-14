@@ -14,6 +14,15 @@ use std::time::Duration;
 
 const USER_AGENT: &str = "harness-rs/0.1";
 
+fn client(timeout_ms: u64) -> Result<reqwest::blocking::Client, ProviderError> {
+    reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        // Timeout global : un provider muet ne doit pas figer la boucle.
+        .timeout(Duration::from_millis(timeout_ms.max(1000)))
+        .build()
+        .map_err(|error| ProviderError::new(format!("client HTTP: {error}"), ErrorKind::Unknown))
+}
+
 /// POST JSON, puis une callback par ligne non vide de la reponse.
 /// La callback renvoie `false` pour interrompre (annulation).
 pub fn post_streaming(
@@ -33,12 +42,7 @@ pub fn post_streaming_with(
     idle_timeout_ms: u64,
     on_line: &mut dyn FnMut(&str) -> Result<bool, ProviderError>,
 ) -> Result<(), ProviderError> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        // Timeout global : un provider muet ne doit pas figer la boucle.
-        .timeout(Duration::from_millis(idle_timeout_ms.max(1000)))
-        .build()
-        .map_err(|error| ProviderError::new(format!("client HTTP: {error}"), ErrorKind::Unknown))?;
+    let client = client(idle_timeout_ms)?;
 
     let mut request = client
         .post(url)
@@ -87,6 +91,38 @@ pub fn post_streaming_with(
     }
 }
 
+/// GET JSON bloquant, avec les memes en-tetes libres que le POST. Sert a
+/// decouvrir les modeles (`GET /models`, `GET /api/tags`) sans ouvrir de flux.
+pub fn get_json(
+    url: &str,
+    headers: &[(String, String)],
+    timeout_ms: u64,
+) -> Result<serde_json::Value, ProviderError> {
+    let client = client(timeout_ms)?;
+    let mut request = client.get(url);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request.send().map_err(|error| {
+        if error.is_timeout() {
+            ProviderError::new(format!("delai depasse: {error}"), ErrorKind::Timeout)
+        } else {
+            ProviderError::new(format!("reseau: {error}"), ErrorKind::Network)
+        }
+    })?;
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(crate::errors::classify_http_error(status.as_u16(), &text));
+    }
+    serde_json::from_str(&text).map_err(|error| {
+        ProviderError::new(
+            format!("reponse JSON invalide: {error}"),
+            ErrorKind::Unknown,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +141,17 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(count, 0);
+        let kind = result.expect_err("erreur").kind;
+        assert!(
+            matches!(kind, ErrorKind::Network | ErrorKind::Timeout),
+            "{kind:?}"
+        );
+    }
+
+    #[test]
+    fn un_get_invalide_devient_une_erreur_reseau_pas_une_panique() {
+        let result = get_json("http://127.0.0.1:1/models", &[], 300);
+        assert!(result.is_err());
         let kind = result.expect_err("erreur").kind;
         assert!(
             matches!(kind, ErrorKind::Network | ErrorKind::Timeout),

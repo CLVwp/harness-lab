@@ -382,7 +382,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             .as_deref()
             .unwrap_or(cfg.provider.id.default_base_url());
         let text = format!(
-            " {url}\n\n Clé API  {}\n\n Entrée · ouvrir une session    Échap · annuler",
+            " {url}\n\n Clé API  {}\n\n Entrée · connecter et lister les modèles    Échap · annuler",
             "•".repeat(key.len().min(36))
         );
         frame.render_widget(

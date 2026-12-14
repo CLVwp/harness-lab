@@ -346,6 +346,9 @@ impl App {
         // ecrit dans la ligne de saisie en repondant a une question.
         if self.pending.is_some() {
             return match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::Approve(false)
+                }
                 KeyCode::Char('y' | 'o') | KeyCode::Enter => Action::Approve(true),
                 KeyCode::Char('n' | 'a') | KeyCode::Esc => Action::Approve(false),
                 _ => Action::None,
@@ -710,6 +713,17 @@ mod tests {
             "une question posee detourne la frappe"
         );
         assert_eq!(app.input_string(), "");
+        let ctrl_c = KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(
+            app.on_key(ctrl_c, 10),
+            Action::Approve(false),
+            "Ctrl+C refuse au lieu d'interrompre un tour deja en attente"
+        );
         assert_eq!(app.on_key(key(KeyCode::Esc), 10), Action::Approve(false));
         // La saisie reprend une fois la question retiree.
         app.pending = None;

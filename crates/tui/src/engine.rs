@@ -37,7 +37,10 @@ pub enum Cmd {
 
 /// Ce que le moteur renvoie.
 pub enum Out {
-    Delegate(String, Sender<ToolResult>),
+    /// Délégation demandée par le modèle : tâche, permissions souhaitées, canal
+    /// de réponse. Hors lecture seule, le studio demande d'abord l'accord de
+    /// l'utilisateur avant de lancer le sous-agent.
+    Delegate(String, PermissionMode, Sender<ToolResult>),
     Session(String),
     Previous(String),
     Finished(StopReason, String),
@@ -138,7 +141,7 @@ fn build(
 ) -> Runtime {
     let mut tools = default_tools();
     if let Some(tx) = delegate {
-        tools.push(Box::new(Delegate(tx)));
+        tools.push(Box::new(Delegate(tx, cfg.mode)));
     }
     let registry = Arc::new(ToolRegistry::new(tools).expect("registre d'outils"));
     let platform = detect(&cfg.cwd);
@@ -187,20 +190,31 @@ fn build(
     }
 }
 
-struct Delegate(Sender<Out>);
+struct Delegate(Sender<Out>, PermissionMode);
 
 impl Tool for Delegate {
     fn name(&self) -> &'static str {
         "subagent"
     }
     fn description(&self) -> &'static str {
-        "Delegue une analyse independante en lecture seule. Donne une mission autonome, sans historique. Renvoie le rapport."
+        "Delegue une mission autonome a un sous-agent sans historique. Lecture seule par defaut ; une autre permission doit etre approuvee par l'utilisateur. Renvoie le rapport."
     }
     fn read_only(&self) -> bool {
         true
     }
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","properties":{"task":{"type":"string"}},"required":["task"]})
+        serde_json::json!({
+            "type":"object",
+            "properties":{
+                "task":{"type":"string","description":"Mission autonome, sans historique"},
+                "mode":{
+                    "type":"string",
+                    "enum":["read-only","inherit","default","accept","auto"],
+                    "description":"Permissions du sous-agent. read-only par defaut, inherit reprend celles du parent. Hors read-only, l'utilisateur confirme."
+                }
+            },
+            "required":["task"]
+        })
     }
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
         let Some(task) = args["task"]
@@ -210,8 +224,19 @@ impl Tool for Delegate {
         else {
             return ToolResult::err("Mission absente");
         };
+        let requested = args["mode"].as_str().unwrap_or("read-only");
+        let mode = if requested.eq_ignore_ascii_case("inherit") {
+            self.1
+        } else {
+            match PermissionMode::parse(requested) {
+                Some(mode) => mode,
+                None => {
+                    return ToolResult::err(format!("Mode de permissions inconnu : {requested}"));
+                }
+            }
+        };
         let (tx, rx) = channel();
-        if self.0.send(Out::Delegate(task.into(), tx)).is_err() {
+        if self.0.send(Out::Delegate(task.into(), mode, tx)).is_err() {
             return ToolResult::err("Studio fermé");
         }
         // Le parent attend hors du thread d'affichage, mais reste interruptible.
@@ -662,15 +687,60 @@ mod tests {
             let task = scope.spawn(|| {
                 let mut ctx = ToolContext::new(".", 100);
                 ctx.abort = Some(&abort);
-                Delegate(tx).run(&serde_json::json!({"task":"analyse"}), &ctx)
+                Delegate(tx, PermissionMode::ReadOnly)
+                    .run(&serde_json::json!({"task":"analyse"}), &ctx)
             });
-            let Out::Delegate(_, reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            let Out::Delegate(_, _, reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
                 panic!()
             };
             abort.store(true, Ordering::Relaxed);
             assert!(task.join().unwrap().is_error);
             assert!(reply.send(ToolResult::ok("trop tard")).is_err());
         });
+    }
+
+    /// Le mode par defaut reste la lecture seule ; `inherit` reprend celui du
+    /// parent, et un mode inconnu ne part jamais en délégation.
+    #[test]
+    fn delegation_resolves_its_permission_mode() {
+        let (tx, rx) = channel();
+        for (args, expected) in [
+            (serde_json::json!({"task":"a"}), PermissionMode::ReadOnly),
+            (
+                serde_json::json!({"task":"b","mode":"inherit"}),
+                PermissionMode::Accept,
+            ),
+            (
+                serde_json::json!({"task":"c","mode":"auto"}),
+                PermissionMode::Auto,
+            ),
+        ] {
+            std::thread::scope(|scope| {
+                let tx = tx.clone();
+                // Le contexte n'est pas Send : il nait dans le thread.
+                let task = scope.spawn(move || {
+                    let ctx = ToolContext::new(".", 100);
+                    Delegate(tx, PermissionMode::Accept).run(&args, &ctx)
+                });
+                let Out::Delegate(_, mode, reply) =
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(mode, expected);
+                let _ = reply.send(ToolResult::ok("fini"));
+                assert!(!task.join().unwrap().is_error);
+            });
+        }
+        let ctx = ToolContext::new(".", 100);
+        let result = Delegate(tx, PermissionMode::ReadOnly)
+            .run(&serde_json::json!({"task":"d","mode":"turbo"}), &ctx);
+        assert!(result.is_error && result.content.contains("turbo"));
+        assert!(
+            rx.try_recv().is_err(),
+            "aucune délégation pour un mode invalide"
+        );
     }
 
     /// Le test qui compte : une ligne tapee traverse le moteur REEL (agent +

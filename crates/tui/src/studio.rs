@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PAGE_COMMANDS: [&str; 15] = [
@@ -70,6 +70,9 @@ pub struct Tab {
     pub bot: Option<String>,
     engine: Engine,
     approval: Option<Sender<bool>>,
+    /// Escalade de permissions demandée par le modèle : on attend le y/n de
+    /// l'utilisateur avant de lancer le sous-agent.
+    delegation: Option<(String, PermissionMode, Sender<ToolResult>)>,
     last: String,
     flow: Option<String>,
     total: usize,
@@ -105,6 +108,7 @@ impl Tab {
             app,
             title: "Brouillon".into(),
             approval: None,
+            delegation: None,
             last: String::new(),
             bot: None,
             flow: None,
@@ -180,6 +184,9 @@ impl Menu {
     }
 }
 
+/// Detection des modeles en cours : le thread renvoie les noms ou une erreur.
+type Discovery = Receiver<(ProviderId, Result<Vec<String>, String>)>;
+
 pub struct Studio {
     pub sidebar: Option<bool>,
     pub tree: Rect,
@@ -187,6 +194,10 @@ pub struct Studio {
     pub tree_max: usize,
     pub recent: Vec<(String, String)>,
     pub connection: Option<(AppConfig, String)>,
+    /// Modeles decouverts pendant la session, par provider. Jamais la cle.
+    pub models: Vec<(ProviderId, Vec<String>)>,
+    /// Detection en cours : un thread interroge le provider, l'UI reste libre.
+    discovery: Option<Discovery>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub menu: Option<Menu>,
@@ -203,6 +214,34 @@ fn skill_prompt(text: &str, input: &str) -> String {
         text.replace("{{input}}", input)
     } else {
         format!("{text}\n\n{input}")
+    }
+}
+
+/// Modeles deja decouverts pour un provider. Fonction libre plutôt que
+/// methode : elle emprunte seulement `models`, pas tout le Studio, qui est
+/// deja emprunte par l'onglet en cours.
+fn known_models(models: &[(ProviderId, Vec<String>)], id: ProviderId) -> &[String] {
+    models
+        .iter()
+        .find(|(provider, _)| *provider == id)
+        .map_or(&[], |(_, models)| models.as_slice())
+}
+
+/// `/subagent [mode] mission` : un premier mot qui est un mode exact change les
+/// permissions du sous-agent, sinon tout est la mission. Les alias flous de
+/// `PermissionMode::parse` (`plan`, `yolo`...) ne sont pas pris ici : « plan »
+/// peut commencer une mission.
+fn subagent_args(args: &str, parent: PermissionMode) -> (PermissionMode, &str) {
+    let args = args.trim();
+    let (word, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let mode = match word {
+        "read-only" | "default" | "accept" | "auto" => PermissionMode::parse(word),
+        "inherit" => Some(parent),
+        _ => None,
+    };
+    match mode {
+        Some(mode) => (mode, rest.trim()),
+        None => (PermissionMode::ReadOnly, args),
     }
 }
 
@@ -289,6 +328,8 @@ impl Studio {
             recent: Vec::new(),
             tabs: vec![tab],
             connection: None,
+            models: Vec::new(),
+            discovery: None,
             active: 0,
             menu: None,
             hits: Vec::new(),
@@ -311,6 +352,27 @@ impl Studio {
                 .take(12)
                 .collect();
         }
+    }
+
+    fn store_models(&mut self, id: ProviderId, models: Vec<String>) {
+        match self.models.iter_mut().find(|(provider, _)| *provider == id) {
+            Some((_, slot)) => *slot = models,
+            None => self.models.push((id, models)),
+        }
+    }
+
+    /// Interroge le provider dans un thread : une API muette ne fige pas l'UI,
+    /// et seuls les noms de modeles reviennent par le canal.
+    fn discover(&mut self, cfg: &AppConfig) {
+        let profile = cfg.provider.clone();
+        let id = profile.id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                harness_core::providers::list_models(&profile).map_err(|error| error.message);
+            let _ = tx.send((id, result));
+        });
+        self.discovery = Some(rx);
     }
 
     fn focus(&mut self, index: usize) {
@@ -531,11 +593,7 @@ impl Studio {
             8 => {
                 add("Thème", self.theme().name, "/theme".into());
                 add("Provider actif", &tab.cfg.label(), "/providers".into());
-                add(
-                    "Modèle · nouvel onglet",
-                    &tab.cfg.model(),
-                    format!("/providers {} ", tab.cfg.provider.id.as_str()),
-                );
+                add("Modèle · nouvel onglet", &tab.cfg.model(), "/model ".into());
                 for mode in PermissionMode::all() {
                     let mark = if mode == tab.cfg.mode { "●" } else { "○" };
                     add(
@@ -585,6 +643,22 @@ impl Studio {
                         format!("/providers {}", id.as_str()),
                     );
                 }
+                let detected: Vec<String> =
+                    known_models(&self.models, tab.cfg.provider.id).to_vec();
+                for model in &detected {
+                    add(
+                        &format!("↳ {model}"),
+                        "modèle détecté · ouvrir un onglet",
+                        format!("/model {model}"),
+                    );
+                }
+                if detected.is_empty() {
+                    add(
+                        "Détecter les modèles",
+                        "interroge le provider choisi",
+                        "/model".into(),
+                    );
+                }
             }
             10 => {
                 add(
@@ -603,7 +677,7 @@ impl Studio {
                 if tab.parent.is_none() && tab.bot.is_none() {
                     add(
                         "+ Déléguer",
-                        "Mission en lecture seule",
+                        "Mission · lecture seule par défaut",
                         "/subagent ".into(),
                     );
                 }
@@ -1150,6 +1224,37 @@ impl Studio {
                 {
                     self.connection = Some((cfg, String::new()));
                 } else {
+                    self.discover(&cfg);
+                    return self.open(cfg, None);
+                }
+            }
+            "/model" => {
+                let id = tab.cfg.provider.id;
+                let current = tab.cfg.model();
+                if args.is_empty() {
+                    let known: Vec<String> = known_models(&self.models, id).to_vec();
+                    let mut out = format!("modèle actif : {current}\n");
+                    if known.is_empty() {
+                        out.push_str("  détection en cours · relancer /model dans un instant\n");
+                    } else {
+                        for model in &known {
+                            let mark = if *model == current { '*' } else { ' ' };
+                            out.push_str("  ");
+                            out.push(mark);
+                            out.push_str(model);
+                            out.push('\n');
+                        }
+                        out.push_str("\n  /model <nom> ouvre un onglet avec ce modèle");
+                    }
+                    tab.app.push_line(&format!("\n{out}\n"));
+                    if known.is_empty() && self.discovery.is_none() {
+                        let cfg = tab.cfg.clone();
+                        self.discover(&cfg);
+                    }
+                } else {
+                    let mut cfg = tab.cfg.clone();
+                    cfg.provider.model = Some(args.to_string());
+                    cfg.validate_budget()?;
                     return self.open(cfg, None);
                 }
             }
@@ -1169,7 +1274,13 @@ impl Studio {
                 cfg.validate_budget()?;
                 return self.open(cfg, None);
             }
-            "/subagent" => self.delegate(i, args, None)?,
+            "/subagent" => {
+                let (mode, mission) = subagent_args(args, tab.cfg.mode);
+                if mission.is_empty() {
+                    return Err("/subagent [read-only|default|accept|auto|inherit] mission".into());
+                }
+                self.delegate(i, mission, mode, None)?
+            }
             "/skill" if op == "run" => {
                 if tab.app.busy {
                     return Err("Session occupée".into());
@@ -1226,6 +1337,7 @@ impl Studio {
         &mut self,
         parent: usize,
         task: &str,
+        mode: PermissionMode,
         reply: Option<Sender<ToolResult>>,
     ) -> Result<(), String> {
         let source = &self.tabs[parent];
@@ -1236,7 +1348,9 @@ impl Studio {
             return Err("Limite de 32 onglets".into());
         }
         let mut cfg = source.cfg.clone();
-        cfg.mode = PermissionMode::ReadOnly;
+        // Le mode est fixé au lancement : le sous-agent ne l'élargira pas
+        // lui-même en cours de route.
+        cfg.mode = mode;
         cfg.session = None;
         let mut child = Tab::start(cfg, false);
         child.parent = Some(parent);
@@ -1249,6 +1363,38 @@ impl Studio {
         self.tabs.push(child);
         self.refresh_family();
         Ok(())
+    }
+
+    /// Reponse de l'utilisateur a la banniere y/n : elle concerne soit une
+    /// escalade de sous-agent, soit une approbation d'outil.
+    fn approve(&mut self, accepted: bool) {
+        if let Some((task, mode, reply)) = self.tabs[self.active].delegation.take() {
+            if accepted {
+                if let Err(e) = self.delegate(self.active, &task, mode, Some(reply.clone())) {
+                    let _ = reply.send(ToolResult::err(e));
+                }
+            } else {
+                let _ = reply.send(ToolResult::err("Délégation refusée par l'utilisateur"));
+            }
+            let tab = &mut self.tabs[self.active];
+            tab.app.pending = None;
+            tab.app.set_notice(if accepted {
+                format!("Sous-agent autorisé · {}", mode.as_str())
+            } else {
+                "Sous-agent refusé".into()
+            });
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        if let Some(reply) = tab.approval.take() {
+            let _ = reply.send(accepted);
+        }
+        tab.app.pending = None;
+        tab.app.set_notice(if accepted {
+            "Outil autorisé"
+        } else {
+            "Outil refusé"
+        });
     }
 
     fn refresh_family(&mut self) {
@@ -1466,6 +1612,36 @@ impl Studio {
 
     pub fn drain(&mut self) -> bool {
         let mut dirty = self.schedule(now());
+        // Detection des modeles : le thread n'a que des noms a rendre, et une
+        // erreur reste une notice, jamais un arret du studio.
+        let received = self.discovery.as_ref().map(Receiver::try_recv);
+        match received {
+            Some(Ok((id, Ok(models)))) if !models.is_empty() => {
+                self.discovery = None;
+                let count = models.len();
+                self.store_models(id, models);
+                self.tabs[self.active]
+                    .app
+                    .set_notice(format!("{count} modèle(s) détecté(s) · /model"));
+                dirty = true;
+            }
+            Some(Ok((_, Ok(_)))) => {
+                self.discovery = None;
+                self.tabs[self.active]
+                    .app
+                    .set_notice("Aucun modèle annoncé par le provider");
+                dirty = true;
+            }
+            Some(Ok((_, Err(error)))) => {
+                self.discovery = None;
+                self.tabs[self.active]
+                    .app
+                    .set_notice(format!("Modèles indisponibles : {error}"));
+                dirty = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.discovery = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
         for i in 0..self.tabs.len() {
             let mut text = String::new();
             for _ in 0..512 {
@@ -1488,9 +1664,25 @@ impl Studio {
                     text.clear();
                 }
                 match message {
-                    Out::Delegate(task, reply) => {
-                        if let Err(e) = self.delegate(i, &task, Some(reply.clone())) {
-                            let _ = reply.send(ToolResult::err(e));
+                    Out::Delegate(task, mode, reply) => {
+                        let tab = &mut self.tabs[i];
+                        if mode == PermissionMode::ReadOnly {
+                            if let Err(e) = self.delegate(i, &task, mode, Some(reply.clone())) {
+                                let _ = reply.send(ToolResult::err(e));
+                            }
+                        } else if tab.app.pending.is_some() {
+                            let _ =
+                                reply.send(ToolResult::err("Une approbation est déjà en attente"));
+                        } else {
+                            // Une escalation demandee par le modele passe par
+                            // l'utilisateur, meme en mode auto : le parent ne
+                            // s'accorde pas de droits tout seul.
+                            tab.app.pending = Some(format!(
+                                "Sous-agent {} · permissions {} · autoriser ? y/n",
+                                short(&task, 32),
+                                mode.as_str()
+                            ));
+                            tab.delegation = Some((task, mode, reply));
                         }
                     }
                     Out::Text(_) => unreachable!(),
@@ -1602,8 +1794,12 @@ impl Studio {
                 Enter if !secret.is_empty() => {
                     let (mut cfg, key) = self.connection.take().unwrap();
                     cfg.provider.api_key = Some(key);
-                    if let Err(e) = self.open(cfg, None) {
-                        self.tabs[self.active].error(&e);
+                    self.discover(&cfg);
+                    match self.open(cfg, None) {
+                        Ok(()) => self.tabs[self.active]
+                            .app
+                            .set_notice("Détection des modèles…"),
+                        Err(e) => self.tabs[self.active].error(&e),
                     }
                 }
                 _ => {}
@@ -1665,7 +1861,7 @@ impl Studio {
                 let tab = &mut self.tabs[self.active];
                 if tab.app.busy || tab.bot.is_some() || tab.parent.is_some() {
                     tab.app
-                        .set_notice("Mode verrouillé pendant le tour ou en lecture seule déléguée");
+                        .set_notice("Mode verrouillé pendant le tour ou pour un sous-agent");
                     return;
                 }
                 let modes = PermissionMode::all();
@@ -1718,6 +1914,10 @@ impl Studio {
                 match tab.app.on_key(key, tab.app.viewport.max(1)) {
                     Action::Quit => self.quit = true,
                     Action::Interrupt => {
+                        if let Some((_, _, reply)) = tab.delegation.take() {
+                            let _ = reply.send(ToolResult::err("Délégation interrompue"));
+                            tab.app.pending = None;
+                        }
                         tab.steps.clear();
                         tab.engine.abort();
                         tab.app.set_notice("Interruption demandée");
@@ -1727,17 +1927,7 @@ impl Studio {
                             }
                         }
                     }
-                    Action::Approve(accepted) => {
-                        if let Some(reply) = tab.approval.take() {
-                            let _ = reply.send(accepted);
-                        }
-                        tab.app.pending = None;
-                        tab.app.set_notice(if accepted {
-                            "Outil autorisé"
-                        } else {
-                            "Outil refusé"
-                        });
-                    }
+                    Action::Approve(accepted) => self.approve(accepted),
                     Action::Submit(line) => self.submit(&line),
                     Action::Copy(text) => crate::clipboard::copy(&text),
                     Action::None => {}
@@ -1957,6 +2147,74 @@ mod tests {
     }
 
     #[test]
+    fn subagent_args_never_steal_a_mission_word() {
+        let parent = PermissionMode::Auto;
+        assert_eq!(
+            subagent_args("plan de test", parent),
+            (PermissionMode::ReadOnly, "plan de test")
+        );
+        assert_eq!(
+            subagent_args("accept corriger les tests", parent),
+            (PermissionMode::Accept, "corriger les tests")
+        );
+        assert_eq!(
+            subagent_args("inherit suite de la mission", parent),
+            (PermissionMode::Auto, "suite de la mission")
+        );
+        assert_eq!(
+            subagent_args("  Mission sans mode  ", parent),
+            (PermissionMode::ReadOnly, "Mission sans mode")
+        );
+    }
+
+    /// Le modele ne peut pas s'accorder des droits tout seul : hors lecture
+    /// seule, le sous-agent n'est lance qu'apres un y explicite.
+    #[test]
+    fn escalated_delegation_waits_for_the_user() {
+        let mut s = setup("delegate-mode");
+        let root = s.tabs[0].cfg.cwd.clone();
+        let (reply, answer) = std::sync::mpsc::channel();
+        s.tabs[0].delegation = Some(("mission".into(), PermissionMode::Accept, reply));
+        s.tabs[0].app.pending = Some("Sous-agent · autoriser ?".into());
+        s.approve(false);
+        assert!(
+            answer.recv().unwrap().is_error,
+            "un refus revient au modele"
+        );
+        assert_eq!(s.tabs.len(), 1, "aucun onglet cree sans accord");
+        let (reply, answer) = std::sync::mpsc::channel();
+        s.tabs[0].delegation = Some(("mission".into(), PermissionMode::Accept, reply));
+        s.tabs[0].app.pending = Some("Sous-agent · autoriser ?".into());
+        s.approve(true);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.tabs[1].cfg.mode, PermissionMode::Accept);
+        assert_eq!(s.tabs[1].parent, Some(0));
+        finish(&mut s);
+        let result = answer.recv().unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn subagent_command_spawns_with_the_typed_mode() {
+        let mut s = setup("delegate-cmd");
+        let root = s.tabs[0].cfg.cwd.clone();
+        s.dispatch("/subagent accept Vérifie les tests").unwrap();
+        assert_eq!(s.tabs[1].cfg.mode, PermissionMode::Accept);
+        assert_eq!(s.tabs[1].parent, Some(0));
+        finish(&mut s);
+        s.dispatch("/subagent").unwrap();
+        assert_eq!(
+            s.menu.as_ref().unwrap().page,
+            11,
+            "sans argument, /subagent ouvre F12"
+        );
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settings_and_secret_entry_are_isolated() {
         let mut s = setup("settings");
         let root = s.tabs[0].cfg.cwd.clone();
@@ -1967,6 +2225,9 @@ mod tests {
         assert_eq!(s.tabs[1].cfg.max_steps, 8);
         assert_eq!(s.tabs[0].cfg.max_steps, 4);
         s.tabs[1].cfg.provider.id = ProviderId::Mistral;
+        // Detection des modeles : un port ferme echoue tout de suite, sans
+        // toucher au vrai service pendant les tests.
+        s.tabs[1].cfg.provider.base_url = Some("http://127.0.0.1:1/v1".into());
         s.dispatch("/providers mistral test").unwrap();
         for c in "test-secret".chars() {
             s.key(KeyEvent::from(KeyCode::Char(c)));
@@ -1981,6 +2242,46 @@ mod tests {
         );
         assert!(s.tabs[1].app.input.is_empty() && s.tabs[1].app.history.is_empty());
         finish(&mut s);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_lists_and_switches_in_a_new_tab() {
+        let mut s = setup("model");
+        let root = s.tabs[0].cfg.cwd.clone();
+        s.store_models(ProviderId::Mock, vec!["mock-1".into(), "mock-2".into()]);
+        s.dispatch("/model").unwrap();
+        let listing = s.tabs[0].app.transcript.lines().join("\n");
+        assert!(listing.contains("mock-1"), "{listing}");
+        assert!(listing.contains("mock-2"), "{listing}");
+        s.dispatch("/model mock-2").unwrap();
+        assert_eq!(s.tabs[1].cfg.model(), "mock-2");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn une_detection_en_tache_de_fond_remplit_le_cache() {
+        let mut s = setup("detect");
+        let root = s.tabs[0].cfg.cwd.clone();
+        let cfg = s.tabs[0].cfg.clone();
+        s.discover(&cfg);
+        let start = Instant::now();
+        while known_models(&s.models, ProviderId::Mock).is_empty() {
+            s.drain();
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "detection bloquee"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            known_models(&s.models, ProviderId::Mock)
+                .first()
+                .map(String::as_str),
+            Some("mock-1")
+        );
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }

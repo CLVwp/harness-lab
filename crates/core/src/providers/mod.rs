@@ -14,6 +14,7 @@ pub use mock::{MockProvider, MockTurn};
 pub use ollama::OllamaProvider;
 pub use openai::OpenAIProvider;
 
+use crate::errors::ProviderError;
 use crate::types::Provider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,6 +143,24 @@ pub fn create_provider(cfg: &ProviderConfig) -> Box<dyn Provider> {
     }
 }
 
+/// Modeles annonces par le provider configure. La cle ne sert qu'a la requete :
+/// seuls les noms remontent, pour l'affichage et le choix du modele.
+pub fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>, ProviderError> {
+    let base_url = cfg
+        .base_url
+        .clone()
+        .unwrap_or_else(|| cfg.id.default_base_url().to_string());
+    match cfg.id {
+        ProviderId::Ollama => ollama::list_models(&base_url),
+        ProviderId::Mock => Ok(vec![
+            cfg.model
+                .clone()
+                .unwrap_or_else(|| cfg.id.default_model().to_string()),
+        ]),
+        _ => openai::list_models(&base_url, cfg.api_key.as_deref()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +200,61 @@ mod tests {
     fn unknown_profile_is_rejected() {
         assert_eq!(ProviderId::parse("OLLAMA"), Some(ProviderId::Ollama));
         assert_eq!(ProviderId::parse("unknown"), None);
+    }
+
+    #[test]
+    fn le_mock_annonce_le_modele_de_sa_configuration() {
+        let models = list_models(&ProviderConfig {
+            id: ProviderId::Mock,
+            model: Some("mock-x".into()),
+            ..Default::default()
+        })
+        .expect("mock hors ligne");
+        assert_eq!(models, vec!["mock-x"]);
+    }
+
+    #[test]
+    fn les_modeles_d_un_serveur_compatible_sont_lus_sur_models() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/models "), "{line}");
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("authorization:") {
+                    assert!(lower.contains("bearer test-key"), "{line}");
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"data":[{"id":"b"},{"id":"a"}]}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let models = list_models(&ProviderConfig {
+            id: ProviderId::OpenAI,
+            base_url: Some(url),
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        })
+        .expect("serveur local");
+        assert_eq!(models, vec!["a", "b"]);
+        worker.join().unwrap();
     }
 }
