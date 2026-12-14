@@ -155,10 +155,10 @@ Sur un vrai terminal, `npm start` ouvre une TUI (ecran alternatif) : transcript
 defilant, palette de commandes au `/`, et une barre d'etat qui ne bouge pas.
 
 ```
-●● bash(command: mkdir test)
+▸ bash(command: mkdir test)
   ✓ code de sortie: 0 [3431 ms]
-  /context   etat du contexte, du budget et des permissions
-  /compact   resume les vieux tours via le modele
+› /context   état du contexte, du budget et des permissions
+  /compact   résume les vieux tours via le modèle
 › /co
 default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░░ · session 3f2a1c
 ```

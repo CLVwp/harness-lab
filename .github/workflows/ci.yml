@@ -26,5 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # tsc téléchargé à la volée en CI : aucune dépendance ajoutée au repo.
-      - run: npx --yes typescript tsc --noEmit
+      # Dernières versions à la volée (--no-save : rien n'est ajouté au repo).
+      # Forme `-p typescript tsc` et pas `npx typescript tsc` : la forme courte
+      # fait passer "tsc" comme un fichier à TS 7, d'où TS5112.
+      - run: npm install --no-save typescript @types/node --no-audit --no-fund
+      - run: npx --yes -p typescript tsc --noEmit

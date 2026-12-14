@@ -71,7 +71,7 @@ while (true) {
 
     rawChars += line.length;
     const chunk = JSON.parse(line) as {
-      message?: { content?: string; tool_calls?: unknown };
+      message?: { content?: string; thinking?: string; tool_calls?: unknown };
       done?: boolean;
       done_reason?: string;
       prompt_eval_count?: number;

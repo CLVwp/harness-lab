@@ -15,7 +15,7 @@
 import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { arch, release, type as osType } from 'node:os';
-import { basename, dirname, extname, join } from 'node:path';
+import { dirname, join, win32 as win32Path } from 'node:path';
 
 export type ShellFamily = 'cmd' | 'powershell' | 'posix';
 
@@ -154,7 +154,7 @@ export function parseProbe(output: string, family: ShellFamily): string[] {
     for (const line of output.split(/\r?\n/)) {
       const file = line.trim();
       if (!file) continue;
-      const name = basename(file, extname(file)).toLowerCase();
+      const name = win32Path.basename(file, win32Path.extname(file)).toLowerCase();
       if (ALL_PROBED.includes(name)) found.add(name);
     }
   }
@@ -230,7 +230,8 @@ function writeCache(cwd: string, info: PlatformInfo): void {
  * Le bloc injecte dans le prompt systeme. Court : il est paye a chaque tour, et
  * il doit rester negligeable devant un budget de contexte de 3 200 tokens.
  */
-export function platformSection(info: PlatformInfo): string {
+// Accepte le sous-ensemble reellement lu : pas besoin du detectedAt du cache.
+export function platformSection(info: PlatformFingerprint & { available: string[] | undefined }): string {
   const label = { windows: 'Windows', mac: 'macOS', linux: 'Linux', other: 'OS inconnu' }[info.osKind];
   const lines = ['## Environnement', `OS: ${info.os} (${info.arch}, ${label}). Shell des outils: ${info.shell}.`];
 

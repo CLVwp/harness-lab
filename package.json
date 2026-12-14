@@ -33,7 +33,7 @@
     "start": "node src/main.ts",
     "agent": "node src/main.ts",
     "print": "node src/main.ts -p",
-    "test": "node --test tests/",
+    "test": "node --test \"tests/**/*.test.ts\"",
     "demo:1": "node demos/01-http-brut.ts",
     "demo:2": "node demos/02-openai-sse.ts",
     "demo:3": "node demos/03-provider-normalise.ts",

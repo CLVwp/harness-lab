@@ -8,8 +8,9 @@
  */
 
 import { readdir, readFile, stat } from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
 import { join, relative, sep } from 'node:path';
-import type { Tool, ToolContext, ToolResult } from './types.ts';
+import type { Tool } from './types.ts';
 import { displayPath, resolveInside, truncate } from './types.ts';
 
 const SKIP_DIRS = new Set([
@@ -75,9 +76,10 @@ export async function walkFiles(root: string, opts: WalkOptions = {}): Promise<s
   async function walk(dir: string): Promise<void> {
     if (found.length >= maxFiles) return;
     opts.signal?.throwIfAborted();
-    let entries: Awaited<ReturnType<typeof readdir>>;
+    // encoding 'utf8' -> Dirent<string> : sinon `name` est un Buffer dans les @types/node recents.
+    let entries: Dirent<string>[];
     try {
-      entries = await readdir(dir, { withFileTypes: true });
+      entries = await readdir(dir, { withFileTypes: true, encoding: 'utf8' });
     } catch {
       return;
     }

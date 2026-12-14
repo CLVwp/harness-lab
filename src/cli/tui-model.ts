@@ -9,7 +9,7 @@
  * entre les deux, ce fichier ne connait que des chaines et des nombres.
  */
 
-import { ESC, padVisible, truncateVisible, visibleLength } from './ansi.ts';
+import { C, ESC, paint, padVisible, truncateVisible, visibleLength } from './ansi.ts';
 import type { Key } from './screen.ts';
 
 export type CommandInfo = { name: string; description: string };
@@ -176,7 +176,7 @@ export function reduce(state: TuiState, key: Key, opts: ReduceOpts): { state: Tu
       const step = key.name === 'up' ? -1 : 1;
       // -1 = la ligne qu'on etait en train d'ecrire.
       const from = next.historyIndex === -1 ? next.history.length : next.historyIndex;
-      const to = Math.min(next.history.length, Math.max(0, from + (key.name === 'up' ? -1 : 1)));
+      const to = Math.min(next.history.length, Math.max(0, from + step));
       next.historyIndex = to >= next.history.length ? -1 : to;
       next.input = next.historyIndex === -1 ? '' : next.history[next.historyIndex];
       next.cursor = next.input.length;
@@ -227,7 +227,8 @@ export type Frame = {
 export function buildFrame(args: {
   transcript: string[];
   state: TuiState;
-  status: string;
+  /** Segments de la barre d'etat ; le premier (le mode) prend l'accent. */
+  status: string[];
   items: CommandInfo[] | null;
   cols: number;
   rows: number;
@@ -245,29 +246,39 @@ export function buildFrame(args: {
   const start = Math.max(0, end - viewport);
   for (let i = 0; i < end - start; i += 1) lines[i] = truncateVisible(transcript[start + i], cols);
 
-  // --- Palette, juste au-dessus de la saisie, selection en video inverse.
+  // --- Palette, juste au-dessus de la saisie. Selection sobre : fleche accent
+  // + nom en clair ; le reste en atténué. Plus de video inverse.
   if (palette.count > 0 && items) {
     const selected = Math.min(state.selected, items.length - 1);
     for (let i = 0; i < palette.count; i += 1) {
       const item = items[i];
-      const text = `${item.name.padEnd(11)} ${item.description}`;
-      const style = i === selected ? `${ESC}7m` : `${ESC}2m`;
-      lines[palette.top + i - 1] = `${style}${padVisible(text, cols)}${ESC}0m`;
+      const name = item.name.padEnd(10);
+      const line =
+        i === selected
+          ? `${paint(C.accent, '\u203A ')}${name} ${paint(C.muted, item.description)}`
+          : `  ${paint(C.muted, name)} ${paint(C.faint, item.description)}`;
+      lines[palette.top + i - 1] = padVisible(line, cols);
     }
   }
 
-  // --- Ligne de saisie. `input` et le prefixe sont en clair : on peut couper
-  // a l'index de caractere sans casser une sequence d'echappement.
+  // --- Ligne de saisie. Le label (›) prend l'accent ; le decalage horizontal
+  // ne s'applique qu'a `input`, jamais au label, pour ne pas couper une SGR.
   const label = state.promptLabel;
-  const full = `${label}${state.input}`;
+  const labelW = visibleLength(label);
   let shift = 0;
-  if (visibleLength(full) >= cols) shift = visibleLength(full) - (cols - 1);
-  lines[rows - 2] = truncateVisible(full.slice(shift), cols - 1);
+  if (labelW + state.input.length >= cols) shift = labelW + state.input.length - (cols - 1);
+  lines[rows - 2] = `${paint(C.accent, label)}${truncateVisible(state.input.slice(shift), Math.max(1, cols - labelW - 1))}`;
 
-  // --- Barre d'etat : derniere ligne, pleine largeur, video inverse.
-  lines[rows - 1] = `${ESC}7m${padVisible(status, cols)}${ESC}0m`;
+  // --- Barre d'etat : derniere ligne, à-plat gris (pas de video inverse),
+  // premier segment (le mode) en accent, séparateurs en hairline.
+  const seg = status
+    .map((s, i) => (i === 0 ? paint(C.accent, s) : paint(C.muted, s)))
+    .join(paint(C.faint, ' \u00B7 '));
+  const clipped = truncateVisible(seg, cols);
+  const pad = ' '.repeat(Math.max(0, cols - visibleLength(clipped)));
+  lines[rows - 1] = `${ESC}${C.statusBg}m${clipped}${pad}${ESC}0m`;
 
-  const cursorCol = Math.max(1, Math.min(cols, visibleLength(label) + state.cursor - shift + 1));
+  const cursorCol = Math.max(1, Math.min(cols, labelW + state.cursor - shift + 1));
   return {
     lines,
     cursor: { row: rows - 1, col: cursorCol },

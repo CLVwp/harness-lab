@@ -7,14 +7,25 @@ ait à le demander.
 
 ```
 ┌ transcript (défilant : souris, PageUp/PageDown) ───────────────┐
-│ ● bash(command: mkdir test)                                    │
-│   ✓ code de sortie: 0 [3431 ms]                                │
+│ ▸ bash(command: mkdir test)          ← nom d'outil en accent    │
+│   ✓ code de sortie: 0 [3431 ms]      ← ok/err en sémantique    │
 │ Le dossier est créé.                                           │
-│  /context   etat du contexte, du budget et des permissions      │  ← palette
-│  /compact   resume les vieux tours via le modele                │
-│ 》 /co                                                          │  ← saisie
-└ default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░░ · session 3f2a1c ┘
+│ › /context   état du contexte, du budget et des permissions     │  ← palette
+│   /compact   résume les vieux tours via le modèle               │
+│ › /co                                                           │  ← saisie
+└ default · ollama/qwen3.5:9b-q4_K_M · contexte ~2100/30000 ██░░░ · session 3f2a1c ┘
+   ↑ barre d'état sur à-plat gris (pas de vidéo inverse), mode en accent
 ```
+
+## Direction visuelle
+
+La chrome reste quiet : fond sombre uni, neutres graphite (`ansi.ts` expose la
+palette `C`), un seul accent (ambre `38;5;179`) pour le prompt `›`, les `▸`
+des appels d'outils et le mode actif dans la barre d'état. La barre d'état est
+un à-plat gris (`48;5;236`), pas de vidéo inverse ; la sélection dans la
+palette est une `›` accent, pas un bloc inversé. Les sémantiques (ok/err/warn)
+sont des 256-color atténués. Le contenu de l'agent — texte, tool calls,
+résultats — porte toute la vie de l'écran.
 
 ## Trois fichiers, trois responsabilités
 

@@ -37,6 +37,8 @@ export type Key =
   | { name: 'ctrl-u' }
   | { name: 'ctrl-w' }
   | { name: 'click'; x: number; y: number }
+  | { name: 'drag'; x: number; y: number }
+  | { name: 'mouseup'; x: number; y: number }
   | { name: 'wheel'; direction: 'up' | 'down' }
   | { name: 'other' };
 
@@ -50,20 +52,21 @@ const CONTROLS: Record<number, Key> = {
   23: { name: 'ctrl-w' },
 };
 
-const CSI_KEYS: Record<string, Key['name']> = {
-  A: 'up',
-  B: 'down',
-  C: 'right',
-  D: 'left',
-  H: 'home',
-  F: 'end',
-  '1~': 'home',
-  '4~': 'end',
-  '7~': 'home',
-  '8~': 'end',
-  '3~': 'delete',
-  '5~': 'pgup',
-  '6~': 'pgdn',
+/** Sequences CSI -> touche complete (objets Key, pas juste le nom). */
+const CSI_KEYS: Record<string, Key> = {
+  A: { name: 'up' },
+  B: { name: 'down' },
+  C: { name: 'right' },
+  D: { name: 'left' },
+  H: { name: 'home' },
+  F: { name: 'end' },
+  '1~': { name: 'home' },
+  '4~': { name: 'end' },
+  '7~': { name: 'home' },
+  '8~': { name: 'end' },
+  '3~': { name: 'delete' },
+  '5~': { name: 'pgup' },
+  '6~': { name: 'pgdn' },
 };
 
 /** Decoupe un morceau de stdin en touches. Un chunk peut en contenir plusieurs. */
@@ -142,17 +145,20 @@ function matchMouse(chunk: string, i: number): { key: Key; length: number } | nu
   const length = m[0].length;
   if (button === 64) return { key: { name: 'wheel', direction: 'up' }, length };
   if (button === 65) return { key: { name: 'wheel', direction: 'down' }, length };
+  // Bit 3 (32) = déplacement bouton enfoncé : c'est un drag (sélection souris).
+  if ((button & 32) !== 0 && (button & 3) === 0) return { key: { name: 'drag', x, y }, length };
+  // Relâché (M) bouton 0 = fin de clic : après un drag, on copie la sélection.
+  if (release && (button & 3) === 0) return { key: { name: 'mouseup', x, y }, length };
   if (release) return { key: { name: 'other' }, length };
-  // Bit 3 (32) = deplacement souris bouton enfonce : ce n'est pas un clic.
-  if ((button & 3) === 0 && (button & 32) === 0) return { key: { name: 'click', x, y }, length };
+  if ((button & 3) === 0) return { key: { name: 'click', x, y }, length };
   return { key: { name: 'other' }, length };
 }
 
 function matchCsi(chunk: string, i: number): { key: Key; length: number } | null {
   const m = /^\u001B\[(\d*)(?:;\d+)?([A-Za-z~])/.exec(chunk.slice(i));
   if (!m) return null;
-  const name = CSI_KEYS[`${m[1]}${m[2]}`] ?? CSI_KEYS[m[2]];
-  return { key: name ? { name } : { name: 'other' }, length: m[0].length };
+  const key: Key = CSI_KEYS[`${m[1]}${m[2]}`] ?? CSI_KEYS[m[2]] ?? { name: 'other' };
+  return { key, length: m[0].length };
 }
 
 function matchPaste(chunk: string, i: number): { key: Key; length: number } | null {
@@ -170,6 +176,8 @@ export type Screen = {
   draw(lines: string[], cursor: { row: number; col: number } | null): void;
   onKeys(handler: (keys: Key[]) => void): void;
   onResize(handler: () => void): void;
+  /** Copie dans le presse-papiers du terminal via OSC 52 (base64). */
+  setClipboard(text: string): void;
   close(): void;
 };
 
@@ -181,8 +189,10 @@ export function openScreen(opts: { stdin?: NodeJS.ReadStream; stdout?: NodeJS.Wr
   let closed = false;
   const wasRaw = Boolean(stdin.isRaw);
 
-  // Ecran alternatif + souris (1000 = clics, 1006 = coordonnees SGR).
-  stdout.write(`${ESC}?1049h${ESC}?25l${ESC}?1000h${ESC}?1006h${ESC}2J`);
+  // Ecran alternatif + souris (1000 = clics, 1006 = coordonnées SGR) +
+  // bracketed paste (2004) : sans ça, Ctrl+Shift+V colle caractère par
+  // caractère et les retours à la ligne déclenchent Entrée.
+  stdout.write(`${ESC}?1049h${ESC}?25l${ESC}?1000h${ESC}?1006h${ESC}?2004h${ESC}2J`);
   stdin.setRawMode?.(true);
   stdin.resume();
 
@@ -192,7 +202,7 @@ export function openScreen(opts: { stdin?: NodeJS.ReadStream; stdout?: NodeJS.Wr
   const restore = () => {
     if (closed) return;
     closed = true;
-    stdout.write(`${ESC}?1006l${ESC}?1000l${ESC}?25h${ESC}0m${ESC}?1049l`);
+    stdout.write(`${ESC}?2004l${ESC}?1006l${ESC}?1000l${ESC}?25h${ESC}0m${ESC}?1049l`);
     if (!wasRaw) stdin.setRawMode?.(false);
   };
   process.once('exit', restore);
@@ -231,6 +241,14 @@ export function openScreen(opts: { stdin?: NodeJS.ReadStream; stdout?: NodeJS.Wr
         ({ cols, rows } = size());
         handler();
       });
+    },
+
+    setClipboard(text) {
+      if (closed) return;
+      // OSC 52 : le terminal met le texte (base64) dans le presse-papiers.
+      // Supporté par Windows Terminal, WezTerm, Alacritty, kitty, iTerm2...
+      const b64 = Buffer.from(text, 'utf8').toString('base64');
+      stdout.write(`${ESC}]52;c;${b64}${ESC}\\`);
     },
 
     close() {
