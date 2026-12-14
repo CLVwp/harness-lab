@@ -74,7 +74,12 @@ pub fn split_segments(messages: &[Message]) -> (Vec<Message>, Vec<Vec<Message>>)
 
 pub fn fit_context(messages: &[Message], opts: ContextOptions) -> ContextPlan {
     let keep_recent = opts.keep_recent_segments.max(1);
-    let cap_chars = (opts.tool_result_cap_tokens * 36 / 10) as usize;
+    // Ratio inverse de `tokens::estimate_tokens` (10 caracteres pour 3.6 tokens).
+    // `saturating_mul` : un cap absurde deborderait en release et s'enroulerait
+    // vers une valeur minuscule, donc TOUT serait tronque. `try_from` ne tronque
+    // pas non plus sur une cible 32 bits.
+    let cap_chars =
+        usize::try_from(opts.tool_result_cap_tokens.saturating_mul(36) / 10).unwrap_or(usize::MAX);
     let before_tokens = estimate_conversation_tokens(messages);
 
     let (system, mut segments) = split_segments(messages);
@@ -254,6 +259,30 @@ mod tests {
             "x".repeat((tokens * 36 / 10) as usize),
             false,
         )
+    }
+
+    #[test]
+    fn un_plafond_de_sortie_d_outil_absurde_ne_deborde_pas() {
+        // Sans `saturating_mul`, `tool_result_cap_tokens * 36` s'enroule en
+        // release : le cap devient minuscule et TOUS les resultats sont tronques.
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("question"),
+            Message::tool("call_1", "grep", "une sortie courte", false),
+        ];
+        let plan = fit_context(
+            &messages,
+            ContextOptions {
+                budget: 1_000_000,
+                keep_recent_segments: 2,
+                tool_result_cap_tokens: u64::MAX,
+            },
+        );
+        assert_eq!(
+            plan.truncated_tool_results, 0,
+            "un cap enorme ne doit rien tronquer"
+        );
+        assert!(!plan.changed);
     }
 
     #[test]

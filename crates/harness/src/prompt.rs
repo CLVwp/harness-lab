@@ -25,6 +25,9 @@ pub fn load_agents_md(cwd: &Path, max_chars: usize) -> Option<String> {
     Some(text)
 }
 
+/// Un jeu d'options en lecture seule, compose uniquement de references :
+/// `Copy` documente qu'il est gratuit a passer par valeur.
+#[derive(Clone, Copy)]
 pub struct PromptOptions<'a> {
     pub cwd: &'a Path,
     pub registry: &'a ToolRegistry,

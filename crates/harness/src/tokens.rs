@@ -9,7 +9,11 @@
 
 use harness_core::types::{Message, Usage};
 
-pub const CHARS_PER_TOKEN: f64 = 3.6;
+/// Ratio mesure, garde sous forme de **fraction entiere** : 10 caracteres pour
+/// 3.6 tokens. Un flottant ici ferait dependre l'arrondi de la plateforme, alors
+/// que `div_ceil` sur des entiers donne le majorant exact, sans `as` douteux.
+const TOKENS_NUM: u64 = 10;
+const TOKENS_DEN: u64 = 36;
 /// Cout fixe par message (balises de role, separateurs ajoutes par l'API).
 pub const MESSAGE_OVERHEAD: u64 = 4;
 
@@ -17,7 +21,10 @@ pub fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    ((text.chars().count() as f64 / CHARS_PER_TOKEN).ceil() as u64).max(1)
+    let chars = text.chars().count() as u64;
+    // `saturating_mul` : on ne veut pas d'un debordement sur une entree
+    // pathologique, meme si la memoire l'interdit en pratique.
+    chars.saturating_mul(TOKENS_NUM).div_ceil(TOKENS_DEN).max(1)
 }
 
 pub fn estimate_message_tokens(message: &Message) -> u64 {
@@ -44,6 +51,10 @@ pub fn add_usage(a: Usage, b: Usage) -> Usage {
 
 /// Calibration : compare l'estimation au compteur reel du provider.
 /// Un ratio > 1.3 ou < 0.7 signale un estimateur a ajuster.
+// Le rapport est un `f64` par construction (c'est un ratio a comparer a 0.7 et
+// 1.3) : les deux conversions sont donc voulues, et `as f64` est le seul moyen
+// d'y arriver sans dependance.
+#[allow(clippy::cast_precision_loss)]
 pub fn calibrate(messages: &[Message], real_input_tokens: u64) -> f64 {
     if real_input_tokens == 0 {
         return 1.0;

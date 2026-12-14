@@ -51,7 +51,10 @@ impl From<BashRecord> for BashLog {
             at: now_iso(),
             cmd: record.cmd,
             code: record.code,
-            ms: record.ms as u64,
+            // `as_millis` rend un `u128` : une conversion seche tronquerait une
+            // duree de plus de 584 millions d'annees, mais surtout elle passerait
+            // inapercue. On sature, et la contrainte u64 reste explicite.
+            ms: u64::try_from(record.ms).unwrap_or(u64::MAX),
             out_bytes: record.out_bytes,
             timed_out: record.timed_out,
         }
@@ -106,14 +109,17 @@ impl SessionStore {
                 .replace('Z', ""),
             short_id()
         );
+        // Le chemin est calcule AVANT `meta` : `id` part dans le `SessionMeta` et
+        // le nom de fichier a besoin de la meme valeur. Construire le chemin en
+        // premier evite un `.clone()` de la chaine.
+        let file = dir.join(format!("{id}.jsonl"));
         let meta = SessionMeta {
-            id: id.clone(),
+            id,
             created_at,
             cwd: cwd.to_string(),
             provider: provider.to_string(),
             model: model.to_string(),
         };
-        let file = dir.join(format!("{}.jsonl", meta.id));
         let store = Self {
             meta,
             file,
@@ -211,7 +217,13 @@ impl SessionStore {
         current.input_tokens += usage.input_tokens;
         current.output_tokens += usage.output_tokens;
         let snapshot = *current;
+        // Le verrou est relache AVANT `queue` : `queue` prend celui de `pending`,
+        // et tenir deux verrous laisse la place a un interblocage le jour ou un
+        // troisieme chemin les prend dans l'autre ordre.
         drop(current);
+        // Compteur en memoire deja a jour : une ecriture de journal qui echoue ne
+        // doit pas faire echouer le tour. `Record::Usage` n'a que des `u64`, donc
+        // la serialisation ne peut pas echouer en pratique.
         let _ = self.queue(&Record::Usage {
             input: snapshot.input_tokens,
             output: snapshot.output_tokens,
@@ -228,15 +240,22 @@ impl SessionStore {
     pub fn record_bash(&self, record: BashRecord) {
         let log = BashLog::from(record);
         self.bash.lock().expect("mutex").push(log.clone());
+        // Meme raison que `record_usage` : le journal ne doit pas faire echouer
+        // le tour, et le clone est celui qui alimente les deux destinations.
         let _ = self.queue(&Record::Bash { b: log });
     }
 
+    /// Serialise un evenement dans le buffer d'append.
+    ///
+    /// Une erreur de serialisation est remontee : l'ignorer ecrirait une ligne
+    /// VIDE dans le JSONL, c'est-a-dire un evenement corrompu qu'aucun relecteur
+    /// ne pourrait ni interpreter ni distinguer d'une ligne tronquee.
     fn queue(&self, record: &Record) -> std::io::Result<()> {
-        let line = serde_json::to_string(record).unwrap_or_default();
-        self.pending
-            .lock()
-            .expect("mutex")
-            .push_str(&format!("{line}\n"));
+        let line = serde_json::to_string(record)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut pending = self.pending.lock().expect("mutex");
+        pending.push_str(&line);
+        pending.push('\n');
         Ok(())
     }
 
@@ -355,8 +374,7 @@ fn short_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     format!("{:x}", nanos & 0xffff_ffff)
 }
 
@@ -364,21 +382,24 @@ fn now_iso() -> String {
     // Pas de dependance de date : on formate l'epoch en ISO 8601 UTC a la main.
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let (days, rem) = (seconds / 86_400, seconds % 86_400);
     let (hours, minutes, secs) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (year, month, day) = civil_from_days(days as i64);
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{secs:02}Z")
 }
 
 /// Algorithme de Howard Hinnant : jours depuis epoch -> (annee, mois, jour).
+// Les `as` internes sont bornes par la construction de l'algorithme : `doe` est
+// dans [0, 146096], `doy` dans [0, 365], `mp` dans [0, 11] et le mois dans [1, 12].
+// Aucune de ces valeurs ne peut deborder de la cible.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
@@ -440,6 +461,35 @@ mod tests {
             "les commandes bash sont dans la session"
         );
         assert_eq!(reopened.bash_log()[0].cmd, "cargo test");
+    }
+
+    #[test]
+    fn l_identifiant_est_le_meme_dans_le_meta_et_dans_le_nom_du_fichier() {
+        // Le chemin est calcule AVANT `meta` pour eviter un clone de la chaine :
+        // les deux doivent rester la meme valeur, sinon `open` ne retrouve plus
+        // la session qu'on vient de creer.
+        let dir = Dir::new("id-fichier");
+        let store = SessionStore::create(&dir.0, ".", "mock", "m").expect("create");
+        let stem = store
+            .file
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .expect("un nom de fichier");
+        assert_eq!(stem, store.meta.id);
+    }
+
+    #[test]
+    fn une_duree_de_bash_hors_bornes_sature_au_lieu_de_tronquer() {
+        // `as_millis()` rend un `u128` : le `as u64` precedent tronquait en
+        // silence. On sature, ce qui reste lisible dans le journal.
+        let log = BashLog::from(BashRecord {
+            cmd: "sleep".into(),
+            code: None,
+            ms: u128::MAX,
+            out_bytes: 0,
+            timed_out: true,
+        });
+        assert_eq!(log.ms, u64::MAX);
     }
 
     #[test]

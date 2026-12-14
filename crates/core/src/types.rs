@@ -219,7 +219,9 @@ pub type Emit<'a> = dyn FnMut(ProviderEvent) -> ControlFlow<()> + 'a;
 
 /// Le contrat que tout provider doit remplir. C'est LA couche d'abstraction.
 pub trait Provider: Send + Sync {
-    fn id(&self) -> &str;
+    /// `&'static str` : un identifiant de provider est une constante de
+    /// compilation, jamais une chaine construite a l'execution.
+    fn id(&self) -> &'static str;
     fn default_model(&self) -> &str;
     fn chat(
         &self,

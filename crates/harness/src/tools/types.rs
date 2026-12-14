@@ -27,7 +27,7 @@ pub struct ToolContext<'a> {
     pub on_bash: Option<&'a dyn Fn(BashRecord)>,
 }
 
-impl<'a> ToolContext<'a> {
+impl ToolContext<'_> {
     pub fn new(cwd: impl Into<PathBuf>, max_output_chars: usize) -> Self {
         Self {
             cwd: cwd.into(),
@@ -67,8 +67,10 @@ impl ToolResult {
 /// Un outil ne panique pas : il renvoie `is_error`. Une erreur d'outil est une
 /// information pour le modele, pas un crash du harness.
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &str;
-    fn description(&self) -> &str;
+    /// `&'static str` : un nom d'outil est une constante, ce qui permet de le
+    /// comparer dans un `match` et de l'exposer dans une table de permissions.
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
     fn parameters(&self) -> serde_json::Value;
     /// true = lecture seule ; sert au preset de permissions et a la documentation.
     fn read_only(&self) -> bool;

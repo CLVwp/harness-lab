@@ -130,7 +130,7 @@ mod tests {
             "read_file",
             "write_file",
         ];
-        expected.sort();
+        expected.sort_unstable();
         assert_eq!(names, expected);
     }
 }

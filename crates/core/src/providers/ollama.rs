@@ -204,7 +204,7 @@ impl OllamaProvider {
 }
 
 impl Provider for OllamaProvider {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "ollama"
     }
 

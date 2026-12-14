@@ -157,11 +157,11 @@ enum Pipe {
 pub struct Bash;
 
 impl Tool for Bash {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "bash"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Execute une commande shell dans le repertoire de travail et renvoie code de sortie, stdout et stderr. A privilegier pour tests, build et git."
     }
 
@@ -216,8 +216,7 @@ impl Tool for Bash {
                 "code de sortie: {}",
                 result
                     .code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".into())
+                    .map_or_else(|| "?".to_string(), |c| c.to_string())
             )
         });
         if !result.stdout.trim().is_empty() {

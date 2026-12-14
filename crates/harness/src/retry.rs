@@ -34,10 +34,21 @@ impl Default for RetryOptions {
 }
 
 /// Exponential backoff + full jitter : uniforme dans [0, min(cap, base*2^n)].
+// `random` est un `f64` injectable (les tests passent 0.0 et 1.0), donc les
+// conversions passent par un flottant. Elles sont bornees plus bas : `random`
+// est clampe, et le resultat est ramene au plafond.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub fn backoff_delay(attempt: u32, base_delay_ms: u64, max_delay_ms: u64, random: f64) -> u64 {
     let ceiling =
         max_delay_ms.min(base_delay_ms.saturating_mul(1u64 << attempt.saturating_sub(1).min(20)));
-    (random * ceiling as f64).round() as u64
+    // On ne suppose pas que l'appelant est bien dans [0, 1) : sans ce clamp, un
+    // `random` a 1.5 depasserait le plafond que la fonction promet de tenir.
+    let scaled = (random.clamp(0.0, 1.0) * ceiling as f64).round();
+    scaled.min(ceiling as f64) as u64
 }
 
 fn aborted(opts: &RetryOptions) -> bool {
@@ -143,6 +154,22 @@ mod tests {
             backoff_delay(1, 500, 8000, 0.0),
             0,
             "full jitter peut tomber a zero"
+        );
+    }
+
+    #[test]
+    fn le_jitter_reste_dans_le_plafond_meme_hors_intervalle() {
+        // `random` vient de l'appelant : la fonction promet un delai dans
+        // [0, plafond], donc elle le borne au lieu de le supposer valide.
+        assert_eq!(
+            backoff_delay(1, 500, 8000, 1.5),
+            500,
+            "au-dela de 1, on plafonne au lieu de depasser le plafond"
+        );
+        assert_eq!(
+            backoff_delay(3, 500, 8000, -1.0),
+            0,
+            "en dessous de 0, on retombe sur zero"
         );
     }
 

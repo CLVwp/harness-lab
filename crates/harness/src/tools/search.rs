@@ -12,6 +12,13 @@ use std::path::Path;
 const MAX_FILES: usize = 2000;
 const MAX_FILE_BYTES: u64 = 512_000;
 
+/// Traduit un glob en expression reguliere.
+///
+/// Tout ce qui n'est pas `*` ou `?` est echappe, donc le motif produit ne peut
+/// pas etre invalide. Le repli « ne matche rien » existe pour la regle du depot
+/// (un outil ne leve pas), pas parce qu'on l'attend : c'est la seule facon
+/// d'exprimer un `Regex` inerte, d'ou l'exception au lint.
+#[allow(clippy::trivial_regex)]
 pub fn glob_to_regexp(pattern: &str) -> Regex {
     let mut out = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
@@ -55,8 +62,7 @@ fn walk(root: &Path, glob: Option<&Regex>, mut on_file: impl FnMut(&Path) -> boo
             let path = entry.path();
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().to_string());
             if path.is_dir() {
                 if !super::fs::SKIP_DIRS.contains(&name.as_str()) {
                     stack.push(path);
@@ -87,11 +93,11 @@ fn walk(root: &Path, glob: Option<&Regex>, mut on_file: impl FnMut(&Path) -> boo
 pub struct Glob;
 
 impl Tool for Glob {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "glob"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Liste les fichiers dont le chemin relatif correspond a un motif glob (**/*.ts, src/*.rs...). Borne a 2000 fichiers."
     }
 
@@ -142,11 +148,11 @@ impl Tool for Glob {
 pub struct Grep;
 
 impl Tool for Grep {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "grep"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Cherche une expression reguliere dans les fichiers du projet. Renvoie chemin:ligne: texte. Borne en nombre de resultats."
     }
 
@@ -176,12 +182,14 @@ impl Tool for Grep {
             Ok(re) => re,
             Err(e) => return ToolResult::err(format!("regex invalide: {e}")),
         };
+        // `try_from` : le clamp suffit a borner, mais tronquer un `u64` en
+        // `usize` sur une cible 32 bits produirait une valeur absurde AVANT le
+        // clamp. On borne d'abord en `u64`, puis on convertit sans perte.
         let max_results = args
             .get("max_results")
             .and_then(Value::as_u64)
-            .map(|n| n as usize)
             .unwrap_or(100)
-            .clamp(1, 1000);
+            .clamp(1, 1000) as usize;
         let root = match resolve_inside(&ctx.cwd, args.get("path"), "path") {
             Ok(p) if p.exists() => p,
             _ => ctx.cwd.clone(),

@@ -222,13 +222,15 @@ impl Agent {
                 },
             );
             if plan.changed {
-                self.messages = plan.messages.clone();
+                // On lit les compteurs AVANT de deplacer `messages` : le clone
+                // copiait toute la conversation a chaque passe de compaction.
                 let event = AgentEvent::Context {
                     before_tokens: plan.before_tokens,
                     after_tokens: plan.after_tokens,
                     dropped_segments: plan.dropped_segments,
                     truncated_tool_results: plan.truncated_tool_results,
                 };
+                self.messages = plan.messages;
                 if !send_event(sink, event) {
                     return;
                 }
@@ -377,8 +379,9 @@ impl Agent {
             }
 
             // --- Execution des outils, sequentielle (l'ordre = les dependances).
-            let calls = turn.tool_calls.clone();
-            for call in calls {
+            // `turn.tool_calls` est deplace : la copie envoyee au message
+            // assistant a deja ete faite, le tour n'en a plus besoin.
+            for call in turn.tool_calls {
                 let started = Instant::now();
                 let parsed = parse_tool_args(&call.args_json);
                 let args_ok = matches!(parsed, ParsedArgs::Ok { .. });
@@ -397,8 +400,8 @@ impl Agent {
                 let preview = truncate_preview(&content);
                 self.persist(message);
                 let event = AgentEvent::ToolResult {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
+                    id: call.id,
+                    name: call.name,
                     ok,
                     preview,
                     ms: started.elapsed().as_millis(),
@@ -600,6 +603,36 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Message::Tool { .. }))
         );
+    }
+
+    #[test]
+    fn le_resultat_d_outil_porte_l_identifiant_et_le_nom_de_l_appel() {
+        // `call.id` et `call.name` sont desormais deplaces dans l'evenement au
+        // lieu d'etre clones. Un mauvais deplacement les viderait sans casser
+        // la compilation, et l'UI afficherait un resultat sans nom.
+        let provider = MockProvider::new(vec![
+            MockTurn::tools(&[("list_dir", "{\"path\":\".\"}")]),
+            MockTurn::text("fini"),
+        ]);
+        let mut a = agent(provider, &[]);
+        let events = collect(&mut a, "liste");
+        let (request_id, request_name) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolRequest { call, .. } => Some((call.id.clone(), call.name.clone())),
+                _ => None,
+            })
+            .expect("un appel d'outil");
+        let (result_id, result_name) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .expect("un resultat d'outil");
+        assert_eq!(result_id, request_id, "l'id survit au deplacement");
+        assert_eq!(result_name, request_name, "le nom survit au deplacement");
+        assert_eq!(result_name, "list_dir");
     }
 
     #[test]

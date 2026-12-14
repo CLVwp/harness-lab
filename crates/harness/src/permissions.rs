@@ -226,13 +226,15 @@ pub fn authorize(
     let base = policy.decision_for(tool);
     let danger = danger_reason(tool, args);
 
-    let mut decision = base;
-    let mut reason = None;
-    if danger.is_some() && base == Decision::Allow {
-        // Escalade : une commande sensible ne passe jamais silencieusement.
-        decision = Decision::Ask;
-        reason = danger.as_ref().map(|d| format!("action sensible: {d}"));
-    }
+    // Escalade : une commande sensible ne passe jamais silencieusement.
+    let (decision, reason) = if danger.is_some() && base == Decision::Allow {
+        (
+            Decision::Ask,
+            danger.as_ref().map(|d| format!("action sensible: {d}")),
+        )
+    } else {
+        (base, None)
+    };
 
     match decision {
         Decision::Allow => PermissionResult {
@@ -245,7 +247,9 @@ pub fn authorize(
         },
         Decision::Ask => {
             let (Some(approve), false) = (approve, non_interactive) else {
-                let what = danger.clone().unwrap_or_else(|| tool.to_string());
+                // `as_deref` emprunte : le clone de l'Option allouait une chaine
+                // pour un `format!` qui l'aurait recopiee de toute facon.
+                let what = danger.as_deref().unwrap_or(tool);
                 return PermissionResult {
                     allowed: false,
                     reason: Some(format!("approbation requise mais impossible ({what})")),
@@ -262,7 +266,7 @@ pub fn authorize(
                     reason: None,
                 }
             } else {
-                let suffix = danger.map(|d| format!(" ({d})")).unwrap_or_default();
+                let suffix = danger.map_or_default(|d| format!(" ({d})"));
                 PermissionResult {
                     allowed: false,
                     reason: Some(format!("refuse par l'utilisateur{suffix}")),

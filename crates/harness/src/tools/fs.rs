@@ -9,10 +9,14 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// `usize::try_from` et pas `as usize` : les arguments viennent du modele et
+/// `u64` ne tient pas dans un `usize` sur une cible 32 bits. En cas de debordement
+/// on retombe sur le defaut plutot que de tronquer silencieusement (une valeur
+/// tronquee ferait lire une plage qui n'a rien a voir).
 fn num(args: &Value, key: &str, fallback: usize) -> usize {
     args.get(key)
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(fallback)
 }
 
@@ -36,11 +40,11 @@ fn write_atomic(file: &Path, content: &str) -> std::io::Result<usize> {
 pub struct ReadFile;
 
 impl Tool for ReadFile {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "read_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Lit un fichier texte du projet. Renvoie le contenu avec numeros de ligne. Utiliser offset/limit pour les gros fichiers."
     }
 
@@ -116,11 +120,11 @@ impl Tool for ReadFile {
 pub struct WriteFile;
 
 impl Tool for WriteFile {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "write_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Ecrit un fichier entier (cree les repertoires manquants). Ecraser un fichier existant remplace tout son contenu."
     }
 
@@ -169,11 +173,11 @@ impl Tool for WriteFile {
 pub struct EditFile;
 
 impl Tool for EditFile {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "edit_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Remplace un extrait exact de texte dans un fichier. old_string doit apparaitre exactement une fois (sinon erreur). Pour tout remplacer, replace_all=true."
     }
 
@@ -258,11 +262,11 @@ pub(super) const SKIP_DIRS: &[&str] = &[
 ];
 
 impl Tool for ListDir {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "list_dir"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Liste un repertoire (recursif, profondeur limitee). Ignore node_modules, .git et les dossiers de build."
     }
 
@@ -317,8 +321,7 @@ fn walk(dir: &Path, level: usize, depth: usize, lines: &mut Vec<String>) {
     for (is_dir, path) in items {
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().to_string());
         let indent = "  ".repeat(level);
         if is_dir {
             lines.push(format!("{indent}{name}/"));
@@ -336,11 +339,11 @@ fn walk(dir: &Path, level: usize, depth: usize, lines: &mut Vec<String>) {
 pub struct DeleteFile;
 
 impl Tool for DeleteFile {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "delete_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Supprime un fichier (pas un repertoire). Action irreversible : a utiliser avec parcimonie."
     }
 

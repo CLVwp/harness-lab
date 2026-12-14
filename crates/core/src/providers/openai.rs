@@ -274,7 +274,7 @@ impl OpenAIProvider {
 }
 
 impl Provider for OpenAIProvider {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "openai"
     }
 

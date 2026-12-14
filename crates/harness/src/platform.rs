@@ -101,23 +101,19 @@ impl Platform {
     /// `command -v` ailleurs. Une sonde qui echoue ne prouve pas l'absence, donc
     /// on ne l'utilise que pour AJOUTER une information positive.
     pub fn has_command(&self, name: &str) -> bool {
-        let mut command = match self.family {
-            ShellFamily::Cmd => {
-                let mut c = Command::new("cmd");
-                c.args(["/C", &format!("where {name} >nul 2>nul")]);
-                c
-            }
-            _ => {
-                let mut c = Command::new(&self.shell);
-                c.args(["-c", &format!("command -v {name} >/dev/null 2>&1")]);
-                c
-            }
+        let mut command = if self.family == ShellFamily::Cmd {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &format!("where {name} >nul 2>nul")]);
+            c
+        } else {
+            let mut c = Command::new(&self.shell);
+            c.args(["-c", &format!("command -v {name} >/dev/null 2>&1")]);
+            c
         };
         command
             .current_dir(&self.cwd)
             .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+            .is_ok_and(|status| status.success())
     }
 }
 

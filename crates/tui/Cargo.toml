@@ -16,3 +16,6 @@ serde_json.workspace = true
 # Pas de crossterm en direct : on passe par le re-export de ratatui, sinon les
 # deux versions de crossterm divergent au premier `cargo update`.
 ratatui = "0.29"
+
+[lints]
+workspace = true

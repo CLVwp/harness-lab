@@ -45,7 +45,12 @@ mod tests {
     use serde_json::json;
 
     fn args(value: Value) -> serde_json::Map<String, Value> {
-        value.as_object().cloned().expect("objet")
+        // On consomme la valeur : `as_object().cloned()` recopiait tout l'objet
+        // pour une fonction de test qui n'en fait qu'un usage.
+        match value {
+            Value::Object(map) => map,
+            other => panic!("objet attendu, eu {other}"),
+        }
     }
 
     #[test]

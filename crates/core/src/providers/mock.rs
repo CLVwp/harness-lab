@@ -126,7 +126,7 @@ impl MockProvider {
 }
 
 impl Provider for MockProvider {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "mock"
     }
 
