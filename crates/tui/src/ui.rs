@@ -89,9 +89,10 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         );
     if !compact {
         paint(frame, header, FIELD);
-        let [brand, title, menu] = Layout::horizontal([
-            Constraint::Length(14),
+        let [brand, title, mode, menu] = Layout::horizontal([
+            Constraint::Length(if area.width >= 56 { 14 } else { 0 }),
             Constraint::Min(0),
+            Constraint::Length(if area.width >= 72 { 23 } else { 12 }),
             Constraint::Length(14),
         ])
         .areas(header);
@@ -108,14 +109,27 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         );
         frame.render_widget(Line::styled("  Ctrl K   ☰ ", accent()), menu);
         state.hits.push((menu, "/menu".into()));
-        state.hits.push((title, "/tabs".into()));
+        let hint = if mode.width > 12 { "  ⇧ Tab" } else { "" };
+        frame.render_widget(
+            Line::styled(
+                format!("  {}{hint}", tab.cfg.mode.as_str()),
+                accent().bg(SELECTED),
+            ),
+            mode,
+        );
+        state.hits.push((mode, "/settings".into()));
+        state.hits.push((
+            title,
+            tab.parent
+                .map_or_else(|| "/tabs".into(), |p| format!("/tabs {}", p + 1)),
+        ));
         state.hits.push((brand, "/project".into()));
     }
     if wide {
         paint(frame, rail, PANEL);
         let side = inset(rail, 1, 1);
         frame.render_widget(Line::styled("  ESPACE DE TRAVAIL", muted()), row(side, 0));
-        for (y, n) in [3, 2, 4, 5, 6, 7, 0].into_iter().enumerate() {
+        for (y, n) in [3, 2, 11, 4, 10, 5, 6, 7, 9, 8, 0].into_iter().enumerate() {
             let r = row(side, y as u16 + 2);
             let selected = state.menu.as_ref().is_some_and(|m| m.page == n);
             let style = if selected {
@@ -134,9 +148,9 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         }
         frame.render_widget(
             Line::styled(format!("  ONGLETS   {}", state.tabs.len()), muted()),
-            row(side, 10),
+            row(side, 13),
         );
-        let space = side.height.saturating_sub(13) as usize;
+        let space = side.height.saturating_sub(15) as usize;
         let first = (state.active + 1).saturating_sub(space);
         for (pos, (idx, t)) in state
             .tabs
@@ -146,7 +160,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             .take(space)
             .enumerate()
         {
-            let r = row(side, 11 + pos as u16);
+            let r = row(side, 14 + pos as u16);
             let focused = idx == state.active;
             let style = if focused {
                 accent().bg(SELECTED).add_modifier(Modifier::BOLD)
@@ -230,7 +244,38 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
             row(welcome, 8),
         );
     }
-    if let Some(menu) = &state.menu {
+    if let Some((cfg, key)) = &state.connection {
+        state.hits.clear();
+        let w = main.width.min(72);
+        let h = main.height.min(7);
+        let panel = Rect::new(
+            main.x + (main.width - w) / 2,
+            main.y + (main.height - h) / 2,
+            w,
+            h,
+        );
+        frame.render_widget(Clear, panel);
+        let url = cfg
+            .provider
+            .base_url
+            .as_deref()
+            .unwrap_or(cfg.provider.id.default_base_url());
+        let text = format!(
+            " {url}\n\n Clé API  {}\n\n Entrée · ouvrir une session    Échap · annuler",
+            "•".repeat(key.len().min(36))
+        );
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().bg(PANEL))
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .border_style(accent())
+                        .title(format!(" {} · clé en mémoire ", cfg.provider.id.as_str())),
+                ),
+            panel,
+        );
+    } else if let Some(menu) = &state.menu {
         let width = main.width.min(76);
         let height = main.height.min(18);
         if width < 8 || height < 5 {
@@ -305,7 +350,7 @@ pub fn studio(frame: &mut Frame, state: &mut Studio) {
         }
         let hints = match menu.page {
             4 => "↔ Pages  Ctrl+U Utiliser  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
-            3..=7 => "↔ Pages  Entrée  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
+            3..=7 | 10 => "↔ Pages  Entrée  Ctrl+E Modifier  Ctrl+D Retirer  Esc",
             _ => "↔ Rubriques   ↑↓ Choisir   Entrée   Esc",
         };
         frame.render_widget(

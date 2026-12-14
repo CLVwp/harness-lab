@@ -17,6 +17,7 @@ pub struct Workspace {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
+    pub skills: BTreeMap<String, String>,
     pub artifacts: BTreeMap<String, String>,
     pub workflows: BTreeMap<String, Vec<String>>,
     pub bots: BTreeMap<String, Bot>,
@@ -25,6 +26,8 @@ pub struct Project {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Bot {
+    #[serde(default)]
+    pub skill: Option<String>,
     pub workflow: String,
     pub trigger: String,
     pub enabled: bool,
@@ -176,6 +179,16 @@ impl Workspace {
                     project.workflows.remove(key).is_some()
                 }
                 "/bot" => project.bots.remove(key).is_some(),
+                "/skill" => {
+                    if project
+                        .bots
+                        .values()
+                        .any(|b| b.skill.as_deref() == Some(key))
+                    {
+                        return Err("Délier le skill avec /bot skill nom -".into());
+                    }
+                    project.skills.remove(key).is_some()
+                }
                 "/hook" => project.hooks.remove(key).is_some(),
                 _ => false,
             };
@@ -201,6 +214,19 @@ impl Workspace {
                 }
                 project.workflows.insert(key.into(), steps);
             }
+            ("/skill", "set") if !value.is_empty() => {
+                project.skills.insert(key.into(), value.into());
+            }
+            ("/bot", "skill") => {
+                let bot = project.bots.get_mut(key).ok_or("Bot introuvable")?;
+                bot.skill = if value == "-" {
+                    None
+                } else if project.skills.contains_key(value) {
+                    Some(value.into())
+                } else {
+                    return Err("Skill introuvable · /skill".into());
+                };
+            }
             ("/bot", "set") => {
                 let (flow, trigger) = split(value);
                 if !project.workflows.contains_key(flow) {
@@ -213,12 +239,14 @@ impl Workspace {
                     ("on", event) => check_event(event)?,
                     _ => return Err("/bot set nom workflow on événement | cron m h j M J".into()),
                 }
+                let existing = project.bots.get(key);
                 project.bots.insert(
                     key.into(),
                     Bot {
                         workflow: flow.into(),
                         trigger: trigger.into(),
-                        enabled: true,
+                        enabled: existing.is_none_or(|b| b.enabled),
+                        skill: existing.and_then(|b| b.skill.clone()),
                     },
                 );
             }

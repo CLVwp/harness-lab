@@ -51,32 +51,29 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 impl AppConfig {
+    pub fn validate_budget(&self) -> Result<(), String> {
+        if self.context_budget.saturating_sub(self.reserve_output) < 1000 {
+            return Err("budget insuffisant : prevoir la reserve de sortie + 1000 tokens".into());
+        }
+        if self.provider.id == ProviderId::Ollama
+            && self
+                .provider
+                .num_ctx
+                .is_some_and(|n| n <= self.context_budget)
+        {
+            return Err("OLLAMA_CONTEXT_LENGTH doit depasser le budget de contexte".into());
+        }
+        Ok(())
+    }
+
     pub fn from_env(provider_override: Option<ProviderId>, cwd: Option<PathBuf>) -> Self {
         let id = provider_override
             .or_else(|| env_string("HARNESS_PROVIDER").and_then(|value| ProviderId::parse(&value)))
             .unwrap_or(ProviderId::Ollama);
         let cwd =
             cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let model = env_string("HARNESS_MODEL").or_else(|| match id {
-            ProviderId::Ollama => env_string("OLLAMA_MODEL"),
-            ProviderId::OpenAI => env_string("OPENAI_MODEL"),
-            ProviderId::Mock => None,
-        });
-        let base_url = match id {
-            ProviderId::Ollama => env_string("OLLAMA_BASE_URL"),
-            ProviderId::OpenAI => env_string("OPENAI_BASE_URL"),
-            ProviderId::Mock => None,
-        };
-
-        let provider = ProviderConfig {
-            id,
-            model,
-            base_url,
-            api_key: env_string("OPENAI_API_KEY"),
-            temperature: Some(0.2),
-            think: env_flag("HARNESS_THINK"),
-            num_ctx: env_string("OLLAMA_CONTEXT_LENGTH").and_then(|v| v.parse().ok()),
-        };
+        let mut provider = Self::profile(id);
+        provider.model = env_string("HARNESS_MODEL").or(provider.model);
 
         let session_dir = env_string("HARNESS_SESSION_DIR")
             .map_or_else(|| cwd.join(".harness").join("sessions"), PathBuf::from);
@@ -99,6 +96,19 @@ impl AppConfig {
             persist: true,
             max_output_chars: usize::try_from(env_number("HARNESS_MAX_OUTPUT_CHARS", 30_000))
                 .unwrap_or(30_000),
+        }
+    }
+
+    pub fn profile(id: ProviderId) -> ProviderConfig {
+        let prefix = id.as_str().to_ascii_uppercase();
+        ProviderConfig {
+            id,
+            model: env_string(&format!("{prefix}_MODEL")),
+            base_url: env_string(&format!("{prefix}_BASE_URL")),
+            api_key: env_string(&format!("{prefix}_API_KEY")),
+            temperature: Some(0.2),
+            think: env_flag("HARNESS_THINK"),
+            num_ctx: env_string("OLLAMA_CONTEXT_LENGTH").and_then(|v| v.parse().ok()),
         }
     }
 

@@ -227,6 +227,7 @@ impl OpenAIMachinery {
 }
 
 pub struct OpenAIProvider {
+    pub(super) profile: super::ProviderId,
     base_url: String,
     model: String,
     api_key: Option<String>,
@@ -238,6 +239,7 @@ pub struct OpenAIProvider {
 impl OpenAIProvider {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
+            profile: super::ProviderId::OpenAI,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: "gpt-4o-mini".into(),
             api_key: None,
@@ -275,7 +277,7 @@ impl OpenAIProvider {
 
 impl Provider for OpenAIProvider {
     fn id(&self) -> &'static str {
-        "openai"
+        self.profile.as_str()
     }
 
     fn default_model(&self) -> &str {
@@ -298,7 +300,16 @@ impl Provider for OpenAIProvider {
         );
         body.insert("stream".into(), json!(true));
         // Sans ca, l'usage n'est jamais transmis en streaming.
-        body.insert("stream_options".into(), json!({ "include_usage": true }));
+        if self.profile != super::ProviderId::Mistral {
+            body.insert("stream_options".into(), json!({ "include_usage": true }));
+        }
+        // Ces profils exigent sinon de rejouer le raisonnement entre appels.
+        if matches!(
+            self.profile,
+            super::ProviderId::DeepSeek | super::ProviderId::Zai
+        ) {
+            body.insert("thinking".into(), json!({"type":"disabled"}));
+        }
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req.tools.iter().map(to_tool).collect();
             body.insert("tools".into(), Value::Array(tools));

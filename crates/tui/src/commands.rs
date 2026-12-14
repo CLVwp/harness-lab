@@ -66,7 +66,7 @@ pub fn dispatch(
 /// La table des commandes. Une seule, pour deux lecteurs : `/help` la liste, la
 /// palette `/` la complete. Deux tables divergeraient au premier ajout — et
 /// c'est exactement comme ca qu'une commande devient invisible.
-pub const COMMANDS: [(&str, &str); 22] = [
+pub const COMMANDS: [(&str, &str); 26] = [
     ("/help", "liste les commandes disponibles"),
     ("/new", "nouvel onglet de session"),
     ("/tabs", "sessions ouvertes · Alt + flèches"),
@@ -79,11 +79,15 @@ pub const COMMANDS: [(&str, &str); 22] = [
     ("/workflow [set|run|rm]", "enchaîner des prompts avec |>"),
     ("/hook [set|rm]", "événement → notify, save ou emit"),
     (
-        "/bot [set|pause|start|run|rm]",
+        "/bot [set|skill|pause|start|run|rm]",
         "workflow sur cron UTC ou événement",
     ),
     ("/emit <nom> [texte]", "déclencher action:nom"),
     ("/menu", "explorer · Ctrl+K"),
+    ("/settings", "réglages · F9 · Shift+Tab pour le mode"),
+    ("/providers [nom] [modèle]", "connexion et modèle · F10"),
+    ("/skill [set|run|rm]", "instructions réutilisables · F11"),
+    ("/subagent [mission]", "déléguer ou naviguer · F12"),
     (
         "/mode [m]",
         "permissions : read-only | default | accept | auto",
@@ -114,6 +118,9 @@ fn help() -> String {
         /workflow set revue Analyse |> Résume · /workflow run revue\n\
         /hook set mémoire done save dernier · /emit livraison\n\
         /bot set matin revue cron 0 9 * * 1-5 · /bot set suivi revue on action:livraison\n\
+        /skill set bref Résume {{input}} · /skill run bref README.md · /bot skill matin bref\n\
+        /subagent Analyse les tests · F12 : parent et sous-agents\n\
+        /providers openai · /settings steps 12 · Maj+Tab : changer de mode\n\
         Événements : open, submit, done, error, clear, tool:nom, artifact:nom, workflow:nom, action:nom\n\
         Entrée = envoyer, Ctrl+C = interrompre, Ctrl+Q = quitter, molette/PageUp = défiler.\n");
     out.push_str("Souris: glisser sur le transcript selectionne AU CARACTERE et copie (OSC52).");

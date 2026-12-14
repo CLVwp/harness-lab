@@ -100,7 +100,9 @@ fn run_tui(cfg: config::AppConfig) -> io::Result<()> {
             Event::Key(key) if key.kind != KeyEventKind::Release => studio.key(key),
             Event::Mouse(mouse) => studio.mouse(mouse),
             Event::Paste(text) => {
-                if let Some(menu) = &mut studio.menu {
+                if let Some((_, secret)) = &mut studio.connection {
+                    secret.push_str(text.trim());
+                } else if let Some(menu) = &mut studio.menu {
                     menu.query.push_str(text.trim());
                     menu.selected = 0;
                 } else {

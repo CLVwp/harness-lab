@@ -16,7 +16,7 @@ use harness::platform::detect;
 use harness::prompt::{PromptOptions, build_system_prompt};
 use harness::session::SessionStore;
 use harness::tokens::estimate_conversation_tokens;
-use harness::tools::{ToolRegistry, default_tools};
+use harness::tools::{Tool, ToolContext, ToolRegistry, ToolResult, default_tools};
 use harness_core::providers::create_provider;
 use harness_core::types::Provider;
 use std::io;
@@ -37,6 +37,7 @@ pub enum Cmd {
 
 /// Ce que le moteur renvoie.
 pub enum Out {
+    Delegate(String, Sender<ToolResult>),
     Session(String),
     Previous(String),
     Finished(StopReason, String),
@@ -72,13 +73,18 @@ pub struct Engine {
 impl Engine {
     /// Creer deux canaux et lancer un thread ne peut pas echouer : un
     /// `io::Result` ici obligeait chaque appelant a un `?` mensonger.
+    #[cfg(test)]
     pub fn spawn(cfg: AppConfig) -> Self {
+        Self::start(cfg, false)
+    }
+
+    pub fn start(cfg: AppConfig, delegate: bool) -> Self {
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (out_tx, out_rx) = channel::<Out>();
         let abort = Arc::new(AtomicBool::new(false));
         let abort_thread = abort.clone();
         // `cfg` reste la propriete du thread ; `run` le prete a `build`.
-        std::thread::spawn(move || run(&cfg, cmd_rx, out_tx, abort_thread));
+        std::thread::spawn(move || run(&cfg, cmd_rx, out_tx, abort_thread, delegate));
         Self {
             cmd: cmd_tx,
             out: out_rx,
@@ -123,8 +129,17 @@ pub struct Runtime {
 
 /// Assemble l'agent. `notify` recoit les messages de demarrage (session reprise,
 /// session non persistee) : l'appelant decide ou ils vont.
-pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn>) -> Runtime {
-    let registry = Arc::new(ToolRegistry::new(default_tools()).expect("registre d'outils"));
+fn build(
+    cfg: &AppConfig,
+    notify: &dyn Fn(String),
+    approve: Option<ApproveFn>,
+    delegate: Option<Sender<Out>>,
+) -> Runtime {
+    let mut tools = default_tools();
+    if let Some(tx) = delegate {
+        tools.push(Box::new(Delegate(tx)));
+    }
+    let registry = Arc::new(ToolRegistry::new(tools).expect("registre d'outils"));
     let platform = detect(&cfg.cwd);
     let provider: Arc<dyn Provider> = Arc::from(create_provider(&cfg.provider));
     let system_prompt = build_system_prompt(PromptOptions {
@@ -167,7 +182,52 @@ pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn
     }
 }
 
-fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBool>) {
+struct Delegate(Sender<Out>);
+
+impl Tool for Delegate {
+    fn name(&self) -> &'static str {
+        "subagent"
+    }
+    fn description(&self) -> &'static str {
+        "Delegue une analyse independante en lecture seule. Donne une mission autonome, sans historique. Renvoie le rapport."
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{"task":{"type":"string"}},"required":["task"]})
+    }
+    fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
+        let Some(task) = args["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolResult::err("Mission absente");
+        };
+        let (tx, rx) = channel();
+        if self.0.send(Out::Delegate(task.into(), tx)).is_err() {
+            return ToolResult::err("Studio fermé");
+        }
+        // Le parent attend hors du thread d'affichage, mais reste interruptible.
+        while !ctx.aborted() {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        ToolResult::err("Délégation interrompue")
+    }
+}
+
+fn run(
+    cfg: &AppConfig,
+    cmd: Receiver<Cmd>,
+    out: Sender<Out>,
+    abort: Arc<AtomicBool>,
+    delegate: bool,
+) {
     let notify = |text: String| {
         let _ = out.send(Out::Note(text));
     };
@@ -197,7 +257,7 @@ fn run(cfg: &AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicB
         mut agent,
         provider,
         registry,
-    } = build(cfg, &notify, Some(approve));
+    } = build(cfg, &notify, Some(approve), delegate.then(|| out.clone()));
     // L'UI partage le drapeau d'annulation : Ctrl+C doit couper un appel HTTP
     // en cours, pas attendre la fin du tour.
     agent.set_abort(abort);
@@ -426,7 +486,7 @@ pub fn run_once(cfg: &AppConfig, prompt: &str) {
         );
         false
     };
-    let Runtime { mut agent, .. } = build(cfg, &notify, Some(Arc::new(approve)));
+    let Runtime { mut agent, .. } = build(cfg, &notify, Some(Arc::new(approve)), None);
     let stdout = io::stdout();
     let mut out = stdout.lock();
     agent.send(prompt, &mut |event| {
@@ -531,6 +591,25 @@ mod tests {
         std::env::temp_dir().join(format!("harness-engine-{tag}-{}", std::process::id()))
     }
 
+    #[test]
+    fn cancelling_parent_unblocks_delegation() {
+        let (tx, rx) = channel();
+        let abort = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let mut ctx = ToolContext::new(".", 100);
+                ctx.abort = Some(&abort);
+                Delegate(tx).run(&serde_json::json!({"task":"analyse"}), &ctx)
+            });
+            let Out::Delegate(_, reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+                panic!()
+            };
+            abort.store(true, Ordering::Relaxed);
+            assert!(task.join().unwrap().is_error);
+            assert!(reply.send(ToolResult::ok("trop tard")).is_err());
+        });
+    }
+
     /// Le test qui compte : une ligne tapee traverse le moteur REEL (agent +
     /// outils + session) et revient sous forme de texte.
     #[test]
@@ -577,7 +656,7 @@ mod tests {
             mut agent,
             provider,
             registry,
-        } = build(&cfg, &|_| {}, None);
+        } = build(&cfg, &|_| {}, None, None);
         agent.send("bonjour", &mut |_| ControlFlow::Continue(()));
         let store = agent.session().unwrap();
         let tmp = store.file.with_extension("jsonl.tmp");

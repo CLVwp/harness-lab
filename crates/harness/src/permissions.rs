@@ -93,6 +93,7 @@ fn read_tools() -> Vec<(&'static str, Decision)> {
         ("list_dir", Decision::Allow),
         ("glob", Decision::Allow),
         ("grep", Decision::Allow),
+        ("subagent", Decision::Allow),
     ]
 }
 

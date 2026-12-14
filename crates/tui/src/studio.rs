@@ -3,8 +3,10 @@ use crate::app::{Action, App};
 use crate::commands::COMMANDS;
 use crate::config::AppConfig;
 use crate::engine::{Engine, Out, short};
+use harness::tools::ToolResult;
 use harness::workspace::{Workspace, check_event, claim_cron, config_file, cron_matches, split};
-use harness::{SessionStore, StopReason};
+use harness::{PermissionMode, SessionStore, StopReason};
+use harness_core::providers::ProviderId;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -14,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PAGE_COMMANDS: [&str; 8] = [
+pub const PAGE_COMMANDS: [&str; 12] = [
     "/menu",
     "/tabs",
     "/sessions",
@@ -23,8 +25,12 @@ pub const PAGE_COMMANDS: [&str; 8] = [
     "/workflow",
     "/hook",
     "/bot",
+    "/settings",
+    "/providers",
+    "/skill",
+    "/subagent",
 ];
-pub const PAGES: [&str; 8] = [
+pub const PAGES: [&str; 12] = [
     "Commandes",
     "Onglets",
     "Sessions",
@@ -33,9 +39,15 @@ pub const PAGES: [&str; 8] = [
     "Workflows",
     "Hooks",
     "Bots",
+    "Réglages",
+    "Providers",
+    "Skills",
+    "Sous-agents",
 ];
 
 pub struct Tab {
+    pub parent: Option<usize>,
+    reply: Option<Sender<ToolResult>>,
     pub app: App,
     pub cfg: AppConfig,
     pub title: String,
@@ -59,11 +71,17 @@ impl Drop for Tab {
 
 impl Tab {
     fn new(cfg: AppConfig) -> Self {
+        Self::start(cfg, true)
+    }
+
+    fn start(cfg: AppConfig, delegate: bool) -> Self {
         let mut app = App::new(80, 1);
         app.set_root(cfg.cwd.clone());
         app.status = cfg.label();
         Self {
-            engine: Engine::spawn(cfg.clone()),
+            parent: None,
+            reply: None,
+            engine: Engine::start(cfg.clone(), delegate),
             cfg,
             app,
             title: "Nouvelle session".into(),
@@ -134,6 +152,7 @@ impl Menu {
 }
 
 pub struct Studio {
+    pub connection: Option<(AppConfig, String)>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub menu: Option<Menu>,
@@ -143,6 +162,14 @@ pub struct Studio {
     file: Option<PathBuf>,
     minute: u64,
     pub quit: bool,
+}
+
+fn skill_prompt(text: &str, input: &str) -> String {
+    if text.contains("{{input}}") {
+        text.replace("{{input}}", input)
+    } else {
+        format!("{text}\n\n{input}")
+    }
 }
 
 fn now() -> u64 {
@@ -212,6 +239,7 @@ impl Studio {
     fn from_tab(tab: Tab, file: Option<PathBuf>, workspace: Workspace) -> Self {
         Self {
             tabs: vec![tab],
+            connection: None,
             active: 0,
             menu: None,
             hits: Vec::new(),
@@ -337,7 +365,109 @@ impl Studio {
                     }
                 }
             }
-            _ => {
+            8 => {
+                add("Provider actif", &tab.cfg.label(), "/providers".into());
+                add(
+                    "Modèle · nouvel onglet",
+                    &tab.cfg.model(),
+                    format!("/providers {} ", tab.cfg.provider.id.as_str()),
+                );
+                for mode in PermissionMode::all() {
+                    let mark = if mode == tab.cfg.mode { "●" } else { "○" };
+                    add(
+                        &format!("{mark} {}", mode.as_str()),
+                        mode.info(),
+                        format!("/mode {}", mode.as_str()),
+                    );
+                }
+                for (field, label, current) in [
+                    ("steps", "Étapes max.", tab.cfg.max_steps.to_string()),
+                    ("budget", "Contexte", tab.cfg.context_budget.to_string()),
+                    (
+                        "output",
+                        "Sortie outil",
+                        tab.cfg.max_output_chars.to_string(),
+                    ),
+                ] {
+                    add(
+                        label,
+                        &format!("{current} · nouvel onglet"),
+                        format!("/settings {field} "),
+                    );
+                }
+            }
+            9 => {
+                for id in ProviderId::ALL {
+                    let profile = if id == tab.cfg.provider.id {
+                        tab.cfg.provider.clone()
+                    } else {
+                        AppConfig::profile(id)
+                    };
+                    let status = if id == tab.cfg.provider.id {
+                        "actif"
+                    } else if matches!(id, ProviderId::Ollama | ProviderId::Mock) {
+                        "local"
+                    } else if profile.api_key.is_some() {
+                        "clé détectée"
+                    } else {
+                        "connecter"
+                    };
+                    add(
+                        id.as_str(),
+                        &format!(
+                            "{status} · {}",
+                            profile.model.as_deref().unwrap_or(id.default_model())
+                        ),
+                        format!("/providers {}", id.as_str()),
+                    );
+                }
+            }
+            10 => {
+                add(
+                    "+ Nouveau skill",
+                    "nom instructions avec {{input}}",
+                    "/skill set ".into(),
+                );
+                if let Some(p) = local {
+                    for (name, text) in &p.skills {
+                        add(name, text, format!("/skill run {name} "));
+                    }
+                }
+            }
+            11 => {
+                let parent = tab.parent.unwrap_or(self.active);
+                if tab.parent.is_none() && tab.bot.is_none() {
+                    add(
+                        "+ Déléguer",
+                        "Mission en lecture seule",
+                        "/subagent ".into(),
+                    );
+                }
+                add(
+                    &format!("↑ {}", self.tabs[parent].title),
+                    "Session principale",
+                    format!("/tabs {}", parent + 1),
+                );
+                for (n, t) in self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.parent == Some(parent))
+                {
+                    add(
+                        &t.title,
+                        if t.app.busy {
+                            "En cours"
+                        } else if t.failed {
+                            "Interrompu"
+                        } else {
+                            "Terminé"
+                        },
+                        format!("/tabs {}", n + 1),
+                    );
+                }
+            }
+            7 => {
                 add(
                     "+ Nouveau bot",
                     "nom workflow cron m h j M J  ou  on événement",
@@ -352,6 +482,13 @@ impl Studio {
                             format!("/bot run {k}"),
                         );
                         add(
+                            &format!("Skill · {k}"),
+                            b.skill
+                                .as_deref()
+                                .unwrap_or("nom du skill ou - pour délier"),
+                            format!("/bot skill {k} "),
+                        );
+                        add(
                             if b.enabled { "Suspendre" } else { "Activer" },
                             k,
                             format!("/bot {op} {k}"),
@@ -359,6 +496,7 @@ impl Studio {
                     }
                 }
             }
+            _ => unreachable!("rubrique inconnue"),
         }
         self.menu = Some(Menu {
             page,
@@ -408,7 +546,7 @@ impl Studio {
         let (cmd, args) = split(&entry.command);
         let (op, rest) = split(args);
         let (key, _) = split(rest);
-        if key.is_empty() || !matches!(menu.page, 3..=7) || entry.label.starts_with('+') {
+        if key.is_empty() || !matches!(menu.page, 3..=7 | 10) || entry.label.starts_with('+') {
             return;
         }
         let root = &self.tabs[self.active].cfg.cwd;
@@ -434,6 +572,12 @@ impl Studio {
                 self.workspace.projects[key].display()
             ),
             ('e', "/hook", _) => entry.command.trim().to_owned(),
+            ('e', "/skill", _) => {
+                let Some(text) = project.and_then(|p| p.skills.get(key)) else {
+                    return;
+                };
+                format!("/skill set {key} {text}")
+            }
             ('e', "/workflow", _) => {
                 let Some(steps) = project.and_then(|p| p.workflows.get(key)) else {
                     return;
@@ -511,7 +655,17 @@ impl Studio {
                 if self.tabs.len() == 1 {
                     return Err("Dernier onglet · Ctrl+Q pour quitter".into());
                 }
+                if self.tabs.iter().any(|t| t.parent == Some(i)) {
+                    return Err("Fermer d'abord les sous-agents · F12".into());
+                }
                 self.tabs.remove(i);
+                for t in &mut self.tabs {
+                    if let Some(parent) = &mut t.parent
+                        && *parent > i
+                    {
+                        *parent -= 1;
+                    }
+                }
                 self.active = i.min(self.tabs.len() - 1);
             }
             "/tabs" if !args.is_empty() => {
@@ -540,7 +694,7 @@ impl Studio {
                 if let Some(index) = self
                     .tabs
                     .iter()
-                    .position(|t| t.cfg.cwd == *path && t.bot.is_none())
+                    .position(|t| t.cfg.cwd == *path && t.bot.is_none() && t.parent.is_none())
                 {
                     self.active = index;
                 } else {
@@ -580,6 +734,55 @@ impl Studio {
                     &text,
                 );
             }
+            "/providers" => {
+                let id = ProviderId::parse(op).ok_or("Provider inconnu · F10")?;
+                let mut cfg = tab.cfg.clone();
+                if id != cfg.provider.id {
+                    cfg.provider = AppConfig::profile(id);
+                }
+                if !rest.is_empty() {
+                    cfg.provider.model = Some(rest.into());
+                }
+                cfg.validate_budget()?;
+                if !matches!(id, ProviderId::Mock | ProviderId::Ollama)
+                    && cfg.provider.api_key.is_none()
+                {
+                    self.connection = Some((cfg, String::new()));
+                } else {
+                    return self.open(cfg, None);
+                }
+            }
+            "/settings" => {
+                let mut cfg = tab.cfg.clone();
+                let n = rest
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("Nombre positif attendu")?;
+                match op {
+                    "steps" => cfg.max_steps = n,
+                    "budget" => cfg.context_budget = n as u64,
+                    "output" => cfg.max_output_chars = n,
+                    _ => return Err("/settings steps|budget|output nombre".into()),
+                }
+                cfg.validate_budget()?;
+                return self.open(cfg, None);
+            }
+            "/subagent" => self.delegate(i, args, None)?,
+            "/skill" if op == "run" => {
+                if tab.app.busy {
+                    return Err("Session occupée".into());
+                }
+                let text = self
+                    .workspace
+                    .local
+                    .get(root)
+                    .and_then(|p| p.skills.get(key))
+                    .ok_or("Skill introuvable")?;
+                let prompt = skill_prompt(text, value);
+                tab.prompt(prompt.clone());
+                self.fire(i, "submit", &prompt);
+            }
             "/workflow" if op == "run" => self.run(i, key, value)?,
             "/bot" if op == "run" => self.active = self.launch(i, key, value)?,
             "/emit" => {
@@ -588,7 +791,7 @@ impl Studio {
                 tab.app.set_notice(format!("Action · {op}"));
                 self.fire(i, &event, rest);
             }
-            "/project" | "/workflow" | "/artifact" | "/bot" | "/hook" => {
+            "/project" | "/workflow" | "/artifact" | "/bot" | "/hook" | "/skill" => {
                 self.edit(i, cmd, args)?;
                 if cmd == "/artifact" && op == "set" {
                     self.fire(
@@ -599,8 +802,8 @@ impl Studio {
                 }
             }
             _ if tab.app.busy => return Err("Tour en cours · Ctrl+N pour une autre session".into()),
-            "/mode" if tab.bot.is_some() && !args.is_empty() => {
-                return Err("Bots en lecture seule".into());
+            "/mode" if (tab.bot.is_some() || tab.parent.is_some()) && !args.is_empty() => {
+                return Err("Bots et sous-agents en lecture seule".into());
             }
             _ if cmd.starts_with('/') => {
                 if cmd == "/mode"
@@ -616,6 +819,67 @@ impl Studio {
             }
         }
         Ok(())
+    }
+
+    fn delegate(
+        &mut self,
+        parent: usize,
+        task: &str,
+        reply: Option<Sender<ToolResult>>,
+    ) -> Result<(), String> {
+        let source = &self.tabs[parent];
+        if source.bot.is_some() || source.parent.is_some() {
+            return Err("Délégation réservée à la session principale".into());
+        }
+        if self.tabs.len() >= 32 {
+            return Err("Limite de 32 onglets".into());
+        }
+        let mut cfg = source.cfg.clone();
+        cfg.mode = PermissionMode::ReadOnly;
+        cfg.session = None;
+        let mut child = Tab::start(cfg, false);
+        child.parent = Some(parent);
+        child.reply = reply;
+        child.title = format!("↳ {}", short(task, 24));
+        self.tabs[parent]
+            .app
+            .push_line(&format!("\n  {} · F12\n", child.title));
+        child.prompt(task.into());
+        self.tabs.push(child);
+        self.refresh_family();
+        Ok(())
+    }
+
+    fn refresh_family(&mut self) {
+        if self.menu.as_ref().is_some_and(|m| m.page == 11) {
+            let old = self.menu.take().unwrap();
+            self.menu(11);
+            let menu = self.menu.as_mut().unwrap();
+            menu.query = old.query;
+            menu.selected = old.selected.min(menu.filtered().count().saturating_sub(1));
+        }
+    }
+
+    fn report(&mut self, i: usize, reason: StopReason) {
+        let child = &mut self.tabs[i];
+        let Some(parent) = child.parent else { return };
+        let result = if reason == StopReason::Completed {
+            ToolResult::ok(harness::tools::truncate(
+                &child.last,
+                child.cfg.max_output_chars,
+            ))
+        } else {
+            ToolResult::err(reason.as_str())
+        };
+        let title = child.title.clone();
+        if let Some(reply) = child.reply.take() {
+            let _ = reply.send(result);
+        } else {
+            self.tabs[parent]
+                .app
+                .push_line(&format!("\n  {title}\n{}\n", result.content));
+        }
+        self.refresh_family();
     }
 
     fn run(&mut self, index: usize, name: &str, input: &str) -> Result<(), String> {
@@ -651,6 +915,18 @@ impl Studio {
             expanded.push_str(remaining);
             prompts.push_back(expanded.replace("{{input}}", input));
         }
+        if let Some(bot) = &tab.bot {
+            let project = &self.workspace.local[&tab.cfg.cwd];
+            if let Some(skill) = project.bots.get(bot).and_then(|b| b.skill.as_ref()) {
+                let text = project
+                    .skills
+                    .get(skill)
+                    .ok_or("Skill du bot introuvable")?;
+                for prompt in &mut prompts {
+                    *prompt = skill_prompt(text, prompt);
+                }
+            }
+        }
         tab.flow = Some(name.into());
         tab.steps = prompts;
         tab.next_step();
@@ -679,7 +955,7 @@ impl Studio {
         // Un bot ne doit pas obtenir les permissions interactives du terminal.
         cfg.mode = harness::PermissionMode::ReadOnly;
         cfg.session = None;
-        let mut tab = Tab::new(cfg);
+        let mut tab = Tab::start(cfg, false);
         tab.bot = Some(name.into());
         tab.title = format!("Bot · {name}");
         let index = if let Some(i) = previous {
@@ -694,6 +970,9 @@ impl Studio {
     }
 
     fn fire(&mut self, index: usize, event: &str, data: &str) {
+        if self.tabs[index].parent.is_some() {
+            return;
+        }
         let root = self.tabs[index].cfg.cwd.clone();
         let Some(project) = self.workspace.local.get(&root) else {
             return;
@@ -750,7 +1029,7 @@ impl Studio {
         let mut due = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let root = &tab.cfg.cwd;
-            if tab.bot.is_some() || !seen.insert(root) {
+            if tab.bot.is_some() || tab.parent.is_some() || !seen.insert(root) {
                 continue;
             }
             if let Some(project) = self.workspace.local.get(root) {
@@ -802,6 +1081,11 @@ impl Studio {
                     text.clear();
                 }
                 match message {
+                    Out::Delegate(task, reply) => {
+                        if let Err(e) = self.delegate(i, &task, Some(reply.clone())) {
+                            let _ = reply.send(ToolResult::err(e));
+                        }
+                    }
                     Out::Text(_) => unreachable!(),
                     Out::Session(id) => tab.cfg.session = Some(id),
                     Out::Previous(text) => tab.last = text,
@@ -816,7 +1100,7 @@ impl Studio {
                     Out::Clear => {
                         tab.app.clear_conversation();
                         tab.last.clear();
-                        if tab.bot.is_none() {
+                        if tab.bot.is_none() && tab.parent.is_none() {
                             tab.title = "Nouvelle session".into();
                         }
                         self.fire(i, "clear", "");
@@ -844,6 +1128,7 @@ impl Studio {
                             tab.cron = None;
                             tab.steps.clear();
                             let flow = tab.flow.take();
+                            self.report(i, reason);
                             if reason == StopReason::Completed {
                                 self.fire(i, "done", &answer);
                                 if let Some(flow) = flow {
@@ -862,6 +1147,7 @@ impl Studio {
                         tab.app.set_busy(false);
                         tab.failed = true;
                         tab.error("Moteur arrêté");
+                        self.report(i, StopReason::Aborted);
                     }
                 }
             }
@@ -878,6 +1164,25 @@ impl Studio {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some((_, secret)) = &mut self.connection {
+            match key.code {
+                Esc => self.connection = None,
+                Char('q') if ctrl => self.quit = true,
+                Char(c) if !ctrl && !c.is_whitespace() => secret.push(c),
+                Backspace => {
+                    secret.pop();
+                }
+                Enter if !secret.is_empty() => {
+                    let (mut cfg, key) = self.connection.take().unwrap();
+                    cfg.provider.api_key = Some(key);
+                    if let Err(e) = self.open(cfg, None) {
+                        self.tabs[self.active].error(&e);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             Char('q') if ctrl => self.quit = true,
             Char('k') if ctrl => {
@@ -900,7 +1205,24 @@ impl Studio {
                 let n = self.tabs.len();
                 self.active = (self.active + if key.code == Left { n - 1 } else { 1 }) % n;
             }
-            F(n @ 1..=8) => self.menu(usize::from(n - 1)),
+            F(n @ 1..=12) => self.menu(usize::from(n - 1)),
+            BackTab | Tab
+                if self.menu.is_none()
+                    && (key.code == BackTab || key.modifiers.contains(KeyModifiers::SHIFT)) =>
+            {
+                let tab = &mut self.tabs[self.active];
+                if tab.app.busy || tab.bot.is_some() || tab.parent.is_some() {
+                    tab.app
+                        .set_notice("Mode verrouillé pendant le tour ou en lecture seule déléguée");
+                    return;
+                }
+                let modes = PermissionMode::all();
+                let index = modes.iter().position(|m| *m == tab.cfg.mode).unwrap();
+                self.submit(&format!(
+                    "/mode {}",
+                    modes[(index + 1) % modes.len()].as_str()
+                ));
+            }
             Char(action @ ('e' | 'd' | 'u')) if ctrl && self.menu.is_some() => {
                 self.menu_action(action)
             }
@@ -947,6 +1269,11 @@ impl Studio {
                         tab.steps.clear();
                         tab.engine.abort();
                         tab.app.set_notice("Interruption demandée");
+                        for child in &self.tabs {
+                            if child.parent == Some(self.active) && child.reply.is_some() {
+                                child.engine.abort();
+                            }
+                        }
                     }
                     Action::Approve(accepted) => {
                         if let Some(reply) = tab.approval.take() {
@@ -968,6 +1295,9 @@ impl Studio {
     }
 
     pub fn mouse(&mut self, mut mouse: MouseEvent) {
+        if self.connection.is_some() {
+            return;
+        }
         let point = (mouse.column, mouse.row).into();
         if mouse.kind == MouseEventKind::Moved {
             if let Some(menu) = &mut self.menu
@@ -1086,6 +1416,106 @@ mod tests {
     }
 
     #[test]
+    fn model_receives_child_result_over_sse() {
+        use serde_json::json;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for n in 0..3 {
+                let (mut socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(len) = line.strip_prefix("content-length: ") {
+                        size = len.parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let tools = body["tools"].as_array().unwrap();
+                assert_eq!(
+                    tools.iter().any(|t| t["function"]["name"] == "subagent"),
+                    n != 1
+                );
+                let delta = match n {
+                    0 => {
+                        json!({"tool_calls":[{"id":"delegation","index":0,"function":{"name":"subagent","arguments":"{\"task\":\"inspecter\"}"}}]})
+                    }
+                    1 => json!({"content":"rapport enfant"}),
+                    _ => {
+                        let last = body["messages"].as_array().unwrap().last().unwrap();
+                        assert_eq!(last["content"], "rapport enfant");
+                        assert_eq!(last["tool_call_id"], "delegation");
+                        json!({"content":"synthèse"})
+                    }
+                };
+                let reason = if n == 0 { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"delta":delta,"finish_reason":reason}]});
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();
+            }
+        });
+        let mut s = setup("delegate");
+        let root = s.tabs[0].cfg.cwd.clone();
+        let mut cfg = s.tabs[0].cfg.clone();
+        cfg.provider.id = ProviderId::Anthropic;
+        cfg.provider.base_url = Some(url);
+        s.open(cfg, None).unwrap();
+        s.dispatch("mission").unwrap();
+        finish(&mut s);
+        assert_eq!(s.tabs[1].last, "synthèse");
+        worker.join().unwrap();
+        assert_eq!(s.tabs[2].parent, Some(1));
+        s.dispatch("/tabs 1").unwrap();
+        s.dispatch("/close").unwrap();
+        assert_eq!(s.tabs[1].parent, Some(0));
+        s.dispatch("/tabs 2").unwrap();
+        s.key(KeyEvent::from(KeyCode::BackTab));
+        assert_eq!(s.tabs[1].cfg.mode, PermissionMode::ReadOnly);
+        assert!(s.dispatch("/mode auto").is_err());
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_and_secret_entry_are_isolated() {
+        let mut s = setup("settings");
+        let root = s.tabs[0].cfg.cwd.clone();
+        s.key(KeyEvent::from(KeyCode::BackTab));
+        assert_eq!(s.tabs[0].cfg.mode, PermissionMode::Accept);
+        assert!(s.dispatch("/settings budget 300").is_err());
+        s.dispatch("/settings steps 8").unwrap();
+        assert_eq!(s.tabs[1].cfg.max_steps, 8);
+        assert_eq!(s.tabs[0].cfg.max_steps, 4);
+        s.tabs[1].cfg.provider.id = ProviderId::Mistral;
+        s.dispatch("/providers mistral test").unwrap();
+        for c in "test-secret".chars() {
+            s.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| crate::ui::studio(f, &mut s)).unwrap();
+        assert!(!format!("{:?}", terminal.backend().buffer()).contains("test-secret"));
+        s.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            s.tabs[2].cfg.provider.api_key.as_deref(),
+            Some("test-secret")
+        );
+        assert!(s.tabs[1].app.input.is_empty() && s.tabs[1].app.history.is_empty());
+        finish(&mut s);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hook_action_runs_isolated_bot_and_cron_only_once_per_project() {
         let mut s = setup("bots");
         let root = s.tabs[0].cfg.cwd.clone();
@@ -1094,6 +1524,8 @@ mod tests {
             "/workflow set revue Lis {{input}} / {{artifact:global:guide}}",
             "/hook set suivi done emit livraison",
             "/bot set relire revue on action:livraison",
+            "/skill set bref En bref : {{input}}",
+            "/bot skill relire bref",
             "/bot set matin revue cron * * * * *",
             "Bonjour",
         ] {
@@ -1109,8 +1541,11 @@ mod tests {
                 .transcript
                 .lines()
                 .join("\n")
-                .contains("Lis (mock) provider pret. / bref")
+                .contains("En bref : Lis (mock) provider pret. / bref")
         );
+        assert!(s.dispatch("/skill rm bref").is_err());
+        s.dispatch("/bot skill relire -").unwrap();
+        s.dispatch("/skill rm bref").unwrap();
         let id = s.tabs[0].cfg.session.clone().unwrap();
         s.dispatch("/new").unwrap();
         s.dispatch(&format!("/resume {id}")).unwrap();

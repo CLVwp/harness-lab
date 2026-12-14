@@ -1,19 +1,61 @@
-# harness-lab — agent de code en couches (Rust)
+# harness-lab
 
-Un harness d'agent de code lisible de bout en bout : providers réels (Ollama
-NDJSON, OpenAI SSE), boucle d'agent, 8 outils, permissions, contexte, sessions,
-compaction et une TUI ratatui. **Zéro runtime async** : `reqwest::blocking`, un
-thread moteur et deux canaux `mpsc` par onglet.
+[![CI](https://github.com/CLVwp/harness-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/CLVwp/harness-lab/actions/workflows/ci.yml)
+[![Licence Apache 2.0](https://img.shields.io/badge/licence-Apache%202.0-blue)](LICENSE)
+
+**Un studio d’agents de code dans le terminal, écrit en Rust.** Ouvrez plusieurs
+projets, déléguez une analyse pendant que vous travaillez et transformez une
+revue récurrente en bot. Chaque session a son modèle, son historique et ses
+permissions.
+
+[Démarrage](#démarrage) · [Providers](#providers) · [Studio](#studio) ·
+[Skills et sous-agents](#skills-et-sous-agents) · [Automatisation](#workflows-hooks-et-bots) · [Architecture](#les-couches)
+
+## Démarrage
+
+Avec [Rust stable](https://rustup.rs/) et Git :
 
 ```bash
-cargo run                            # TUI (terminal interactif)
-cargo run -- -p "lis README.md"      # mode non interactif : réponse sur stdout
-cargo run -- --help                  # tous les drapeaux
-cargo test --locked                  # tests hors ligne, provider mock
-cargo clippy --all-targets           # 0 warning
+git clone https://github.com/CLVwp/harness-lab.git
+cd harness-lab
+cargo run --locked -- --provider mock
 ```
 
-Variables utiles : `HARNESS_PROVIDER` (`ollama|openai|mock`), `HARNESS_MODEL`,
+Le mode `mock` donne une réponse fixe, sans réseau ni clé. Pour travailler sur
+un vrai projet, installez le binaire puis lancez `harness` depuis son dossier.
+**F10** choisit le fournisseur ; **Ctrl+K** retrouve toutes les commandes.
+
+```bash
+cargo install --locked --path crates/tui
+harness --provider ollama --read-only
+harness --provider openai --read-only -p "Résume README.md"
+harness --help
+```
+
+## Providers
+
+Dans **F10**, sélectionnez un profil. Si sa clé manque, le studio ouvre un
+champ masqué. La clé reste en mémoire, en dehors de l'historique et de
+`workspace.json`. Le premier prompt effectue la requête. Pour réutiliser une
+clé au démarrage ou avec un bot planifié, exportez la variable correspondante.
+
+| Profil | Modèle par défaut | Clé |
+|---|---|---|
+| `ollama` | `qwen3.5:9b-q4_K_M` | serveur local sur le port 11434 |
+| `openai` | `gpt-4o-mini` | `OPENAI_API_KEY` |
+| `anthropic` | `claude-sonnet-4-6` | `ANTHROPIC_API_KEY` |
+| `deepseek` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` |
+| `mistral` | `mistral-small-latest` | `MISTRAL_API_KEY` |
+| `zai` | `glm-4.7` | `ZAI_API_KEY` |
+| `mock` | `mock-1` | hors ligne |
+
+Ollama utilise `/api/chat`. Les profils distants utilisent Chat Completions
+en streaming, dont la [couche de compatibilité Anthropic](https://platform.claude.com/docs/en/api/openai-sdk).
+Pour un modèle précis, utilisez `/providers mistral mistral-large-latest`,
+`--model` ou `MISTRAL_MODEL`. Chaque profil accepte aussi son propre
+`<PROFIL>_BASE_URL`. Choisissez un modèle qui prend en charge les outils.
+
+Variables utiles : `HARNESS_PROVIDER`, `HARNESS_MODEL`,
 `HARNESS_MODE` (`read-only|default|accept|auto`), `HARNESS_CONTEXT_BUDGET`,
 `HARNESS_MAX_STEPS`, `OLLAMA_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`.
 Voir `.env.example` (les variables doivent être exportées dans le shell).
@@ -44,14 +86,26 @@ utiliser ←/→ pour changer de rubrique, ↑/↓ pour choisir, Entrée pour ou
 | F6 ou `/workflow` | Enchaînements de prompts |
 | F7 ou `/hook` | Réactions aux événements |
 | F8 ou `/bot` | Exécution, suspension et activation des bots |
+| F9 ou `/settings` | Permissions, modèle, limites de contexte, d'étapes et de sortie des outils |
+| F10 ou `/providers` | Choisir le fournisseur et ouvrir une session |
+| F11 ou `/skill` | Créer, modifier ou lancer des instructions réutilisables |
+| F12 ou `/subagent` | Déléguer une mission et naviguer entre parent et enfants |
+
+**Maj+Tab** change les permissions de l'onglet au repos. Le mode apparaît
+dans l'en-tête : `read-only` (lecture), `default` (écritures et shell sur
+approbation), `accept` (éditions autorisées), `auto` (approbations limitées
+aux opérations sensibles). Les bots et sous-agents restent en lecture seule.
+Les autres réglages ouvrent un nouvel onglet : `/settings steps 12`,
+`/settings budget 24000`, `/settings output 10000` (caractères par outil).
+Ils s'appliquent à cette session et à celles créées depuis celle-ci.
 
 **Ctrl+N** crée une session ; **Alt+←/→** change d'onglet ; **Alt+W** ferme
-l'onglet inactif au sens du moteur (aucun tour en cours). Les autres sessions
+l'onglet courant quand son moteur est au repos. Les autres sessions
 continuent pendant la navigation. Chaque onglet conserve sa saisie, sa sélection
 et ses approbations. `?` signale une approbation en attente. Ctrl+C interrompt
 le tour actif, Ctrl+Q quitte le studio.
 
-Dans les listes F4 à F8, **Ctrl+E** prépare une modification et **Ctrl+D**
+Dans les listes F4 à F8 et F11, **Ctrl+E** prépare une modification et **Ctrl+D**
 prépare le retrait de l'élément sélectionné. Relire la commande et valider avec
 Entrée. Les noms utilisent lettres, chiffres, point, tiret ou `_`, sans espace.
 
@@ -78,6 +132,31 @@ Le dossier canonique identifie le projet, même avec plusieurs alias.
 au modèle. Utiliser `global:nom` pour partager un artefact entre projets.
 Les données sont enregistrées en JSON dans `~/.harness/workspace.json`
 (`%USERPROFILE%\.harness` sous Windows), ou sous `HARNESS_HOME` si défini.
+
+### Skills et sous-agents
+
+```text
+/subagent Repère les tests de reprise de session et liste les cas manquants.
+/skill set revue Pour chaque anomalie, cite le fichier, le risque et un test. {{input}}
+/skill run revue Examine crates/harness/src/session.rs
+/workflow set lecture Lis {{input}} et vérifie les cas limites.
+/bot set relecteur lecture on action:revue
+/bot skill relecteur revue
+/emit revue crates/harness/src/session.rs
+```
+
+Un **skill** est un texte d'instructions enregistré par projet. `{{input}}`
+reçoit la demande, ou chaque prompt du workflow si le skill est lié à un bot.
+Sans marqueur, le studio ajoute la demande à la suite. F8 propose le lien
+pour chaque bot. `/bot skill relecteur -` le retire ; `/skill rm revue`
+supprime ensuite le skill.
+
+Un **sous-agent** hérite du projet et du modèle, avec une conversation séparée.
+`/subagent <mission>` laisse la main au parent et affiche le rapport dans son
+transcript. Le modèle peut aussi appeler l'outil `subagent` en TUI : il reçoit
+alors le rapport comme résultat d'outil pour poursuivre son travail. F12 montre
+la progression et permet de rejoindre un enfant ou son parent. Les enfants
+ne délèguent pas et ne déclenchent pas les automatismes du projet.
 
 ### Workflows, hooks et bots
 
@@ -137,9 +216,8 @@ entre le studio et le planificateur partageant le même `HARNESS_HOME`.
 
 ## Décisions (et pourquoi)
 
-- **Pas de runtime async.** `reqwest::blocking` + un thread pour l'agent + `mpsc`
-  vers l'UI. 90 % de la complexité d'un agent Rust vient de tokio pour un
-  bénéfice nul quand il y a un seul utilisateur devant un seul écran.
+- **Pas de runtime async applicatif.** `reqwest::blocking` et un thread par
+  moteur. Le studio traite les événements de chaque onglet via `mpsc`.
 - **Un provider pousse les événements dans un callback** (`Emit`) au lieu de
   renvoyer un stream. `ControlFlow::Break` = annulation, sans `AbortSignal`, sans
   future à faire voyager.
@@ -168,7 +246,7 @@ entre le studio et le planificateur partageant le même `HARNESS_HOME`.
 | 1 — vocabulaire | `core::types` | messages, événements, `Provider` (le contrat) |
 | 2 — erreurs | `core::errors` | kinds classés (réessayable ou non), HTTP compris |
 | 2 — réassemblage | `core::accumulate` | les deltas JSON deviennent des `ToolCall` complets |
-| 3 — fabrique | `core::providers::create_provider` | un seul endroit connaît les trois providers |
+| 3 — fabrique | `core::providers::create_provider` | profils, modèles, URL et transports |
 | 4 — outils | `harness::tools::{fs,search,bash}` | lire, écrire, éditer, lister, supprimer, glob, grep, bash |
 | 5 — prompt / plateforme | `harness::{prompt,platform}` | ce que le modèle sait de son environnement |
 | 6 — boucle | `harness::agent` | appels, outils, permissions, contexte, persistance |
@@ -203,6 +281,12 @@ coopérative : une lecture HTTP bloquée doit rendre la main avant que le moteur
 puisse traiter l'interruption.
 
 ## Ce que les tests vérifient
+
+```bash
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+```
 
 - `core` : accumulation des tool calls, flux SSE/NDJSON, classification
   d'erreurs HTTP, fabrique de providers, transport (URL invalide → erreur, pas

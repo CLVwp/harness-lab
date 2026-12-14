@@ -13,8 +13,10 @@ README) : ne pas la réintroduire ici.
 - **Zéro dépendance inutile.** `serde`, `serde_json`, `regex`, `reqwest`
   (rustls) et `ratatui`, point. Avant d'en ajouter une, chercher dans la
   bibliothèque standard : `std::fs`, `std::process`, `std::sync::mpsc`.
-- **Pas de runtime async.** `reqwest::blocking` + un thread pour le moteur +
-  deux canaux `mpsc`. Une dépendance async en tire dix.
+- **Pas de runtime async applicatif.** `reqwest::blocking`, un thread par moteur
+  et deux canaux `mpsc` par onglet. Seules les lectures déjà autorisées peuvent
+  partager un lot (quatre maximum). Garder l'ordre des résultats ; une écriture
+  ou une approbation coupe le lot.
 - **Une dépendance se déclare dans `[workspace.dependencies]`**, jamais dans un
   crate seul : c'est ce qui rend une dérive visible en revue.
 - **Commentaires en français, identifiants en anglais.** Le code est du matériel
@@ -26,6 +28,18 @@ README) : ne pas la réintroduire ici.
 - **L'UI ne touche jamais l'`Agent`** : elle envoie une ligne dans le canal et
   reçoit des événements. Sinon l'approbation d'outil et l'annulation deviennent
   impossibles à raisonner.
+- **Studio** : `studio.rs` orchestre les onglets et les événements. `ui.rs`
+  dessine et enregistre les cibles souris. Pour une commande, synchroniser
+  `COMMANDS`, la page éventuelle (`PAGES`, `PAGE_COMMANDS`), l'aide et le README.
+- **Délégation** : bots et sous-agents en lecture seule, sans outil `subagent`.
+  Le moteur parent attend sa réponse hors du rendu. Tester succès, interruption,
+  fermeture et navigation quand les indices d'onglets changent.
+- **Profils** : modèles et URL par défaut dans `core::providers`. Ne jamais
+  réutiliser la clé d'un autre profil, ni mettre de clé dans le transcript,
+  l'historique de saisie, `workspace.json` ou les traces de débogage.
+- **Persistance** : conserver la lecture des espaces existants (`serde(default)`).
+  Les automatisations viennent de l'espace utilisateur, jamais d'un dépôt cloné.
+  Tester les déclencheurs en TUI et sans terminal (`--tick`, `--emit`).
 - **Le décodage des entrées ne s'écrit pas à la main** : crossterm livre des
   `Event` complets. Réécrire un parseur de séquences CSI est un retour en arrière.
 - **Le transcript est pré-recoupé par nous** (une ligne d'écran = un index).
@@ -35,8 +49,8 @@ README) : ne pas la réintroduire ici.
 ## Vérifications obligatoires
 
 ```bash
-cargo test                 # tous les tests, hors ligne, provider mock
-cargo clippy --all-targets # 0 warning attendu
+cargo test --locked        # mock ou serveur local, sans clé externe
+cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
 

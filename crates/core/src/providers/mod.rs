@@ -21,22 +21,32 @@ pub enum ProviderId {
     #[default]
     Ollama,
     OpenAI,
+    Anthropic,
+    DeepSeek,
+    Mistral,
+    Zai,
     Mock,
 }
 
 impl ProviderId {
+    pub const ALL: [Self; 7] = [
+        Self::Ollama,
+        Self::OpenAI,
+        Self::Anthropic,
+        Self::DeepSeek,
+        Self::Mistral,
+        Self::Zai,
+        Self::Mock,
+    ];
     pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "ollama" => Some(Self::Ollama),
-            "openai" => Some(Self::OpenAI),
-            "mock" => Some(Self::Mock),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|id| id.as_str().eq_ignore_ascii_case(value))
     }
 }
 
 /// Configuration d'un provider, telle qu'elle sort de l'environnement.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ProviderConfig {
     pub id: ProviderId,
     pub model: Option<String>,
@@ -54,6 +64,10 @@ impl ProviderId {
         match self {
             Self::Ollama => "ollama",
             Self::OpenAI => "openai",
+            Self::Anthropic => "anthropic",
+            Self::DeepSeek => "deepseek",
+            Self::Mistral => "mistral",
+            Self::Zai => "zai",
             Self::Mock => "mock",
         }
     }
@@ -62,6 +76,10 @@ impl ProviderId {
         match self {
             Self::Ollama => "qwen3.5:9b-q4_K_M",
             Self::OpenAI => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::DeepSeek => "deepseek-v4-flash",
+            Self::Mistral => "mistral-small-latest",
+            Self::Zai => "glm-4.7",
             Self::Mock => "mock-1",
         }
     }
@@ -70,6 +88,10 @@ impl ProviderId {
         match self {
             Self::Ollama => "http://localhost:11434",
             Self::OpenAI => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::Mistral => "https://api.mistral.ai/v1",
+            Self::Zai => "https://api.z.ai/api/paas/v4",
             Self::Mock => "",
         }
     }
@@ -99,8 +121,13 @@ pub fn create_provider(cfg: &ProviderConfig) -> Box<dyn Provider> {
             }
             Box::new(provider)
         }
-        ProviderId::OpenAI => {
+        ProviderId::OpenAI
+        | ProviderId::Anthropic
+        | ProviderId::DeepSeek
+        | ProviderId::Mistral
+        | ProviderId::Zai => {
             let mut provider = OpenAIProvider::new(base_url).with_model(model);
+            provider.profile = cfg.id;
             if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
                 provider = provider.with_api_key(key.clone());
             }
@@ -118,6 +145,19 @@ pub fn create_provider(cfg: &ProviderConfig) -> Box<dyn Provider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_keep_their_identity() {
+        for id in ProviderId::ALL {
+            assert_eq!(ProviderId::parse(id.as_str()), Some(id));
+            let p = create_provider(&ProviderConfig {
+                id,
+                ..Default::default()
+            });
+            assert_eq!(p.id(), id.as_str());
+            assert_eq!(p.default_model(), id.default_model());
+        }
+    }
 
     #[test]
     fn la_fabrique_rend_le_provider_demande_avec_le_bon_modele_par_defaut() {
@@ -138,8 +178,8 @@ mod tests {
     }
 
     #[test]
-    fn un_provider_inconnu_retombe_sur_ollama_comme_cote_typescript() {
+    fn unknown_profile_is_rejected() {
         assert_eq!(ProviderId::parse("OLLAMA"), Some(ProviderId::Ollama));
-        assert_eq!(ProviderId::parse("mistral"), None);
+        assert_eq!(ProviderId::parse("unknown"), None);
     }
 }

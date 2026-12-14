@@ -19,10 +19,10 @@ Usage:
   harness --emit <action>       déclencher les bots liés à action:nom
 
 Options:
-  --provider <ollama|openai|mock>  provider d'inference
+  --provider <nom>                 ollama, openai, anthropic, deepseek, mistral, zai, mock
   --model <nom>                    modele
-  --base-url <url>                 endpoint (OLLAMA_BASE_URL / OPENAI_BASE_URL)
-  --api-key <cle>                  cle API (OPENAI_API_KEY)
+  --base-url <url>                 endpoint du provider
+  --api-key <cle>                  cle API du provider
   -p, --print <prompt>             executer puis sortir
   --resume <id>                    reprendre une session existante
   --cwd <dir>                      repertoire de travail
@@ -88,10 +88,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--provider" => {
                 let raw = value(args, &mut index, arg)?;
-                provider =
-                    Some(ProviderId::parse(&raw).ok_or_else(|| {
-                        format!("provider inconnu: {raw} (ollama, openai, mock)")
-                    })?);
+                provider = Some(
+                    ProviderId::parse(&raw)
+                        .ok_or_else(|| format!("provider inconnu: {raw} (voir --help)"))?,
+                );
             }
             "--model" => model = Some(value(args, &mut index, arg)?),
             "--base-url" => base_url = Some(value(args, &mut index, arg)?),
@@ -136,17 +136,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     cfg.max_steps = max_steps.unwrap_or(cfg.max_steps);
     cfg.context_budget = context_budget.unwrap_or(cfg.context_budget);
     cfg.mode = mode_override.unwrap_or(cfg.mode);
-    if !help && cfg.context_budget.saturating_sub(cfg.reserve_output) < 1000 {
-        return Err("budget insuffisant : prevoir la reserve de sortie + 1000 tokens".into());
-    }
-    if !help
-        && cfg.provider.id == ProviderId::Ollama
-        && cfg
-            .provider
-            .num_ctx
-            .is_some_and(|n| n <= cfg.context_budget)
-    {
-        return Err("OLLAMA_CONTEXT_LENGTH doit depasser le budget de contexte".into());
+    if !help {
+        cfg.validate_budget()?;
     }
     if no_session {
         cfg.session = None;
