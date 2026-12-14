@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/harness", "crates/tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Les dependances vivent ici et nulle part ailleurs : un crate qui en ajoute une
+# sans passer par le workspace se voit tout de suite.
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+# blocking + rustls : pas de runtime async, pas d'OpenSSL a installer sur Windows.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

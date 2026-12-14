@@ -1,0 +1,18 @@
+[package]
+name = "harness-tui"
+description = "L'interface : rendu ratatui, saisie crossterm, selection au caractere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-core = { path = "../core" }
+harness = { path = "../harness" }
+serde_json.workspace = true
+# Pas de crossterm en direct : on passe par le re-export de ratatui, sinon les
+# deux versions de crossterm divergent au premier `cargo update`.
+ratatui = "0.29"

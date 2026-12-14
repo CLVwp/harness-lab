@@ -1,0 +1,540 @@
+//! Le moteur, dans son propre thread.
+//!
+//! Pourquoi un thread et pas de l'async : l'`Agent` est une boucle bloquante
+//! (appel HTTP, outils, attente d'approbation). Un thread + deux canaux `mpsc`
+//! donnent exactement la meme chose qu'un runtime, sans runtime.
+//!
+//! Une seule regle : l'UI ne touche JAMAIS l'`Agent`. Elle envoie une ligne,
+//! elle recoit des evenements. Tout le reste (outils, session, permissions)
+//! vit ici.
+
+use crate::commands;
+use crate::config::AppConfig;
+use harness::agent::{Agent, AgentEvent, AgentOptions, ApproveFn, Level, StopReason};
+use harness::permissions::{ApprovalRequest, PermissionMode};
+use harness::platform::detect;
+use harness::prompt::{PromptOptions, build_system_prompt};
+use harness::session::SessionStore;
+use harness::tokens::estimate_conversation_tokens;
+use harness::tools::{ToolRegistry, default_tools};
+use harness_core::providers::create_provider;
+use harness_core::types::{Message, Provider, Role};
+use std::io;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+const ARGS_PREVIEW: usize = 120;
+
+/// Ce que l'UI envoie.
+pub enum Cmd {
+    /// Une ligne tapee : commande `/...` ou prompt utilisateur.
+    Line(String),
+    Shutdown,
+}
+
+/// Ce que le moteur renvoie.
+pub enum Out {
+    /// Morceau de reponse du modele (a coller tel quel).
+    Text(String),
+    /// Ligne systeme deja mise en forme (finit par un saut de ligne).
+    Line(String),
+    /// Message ephemere pour la barre d'etat.
+    Note(String),
+    Busy(bool),
+    Status(String),
+    /// Demande d'approbation : l'UI repond `true`/`false` sur `reply`.
+    Approve {
+        question: String,
+        reply: Sender<bool>,
+    },
+    Exit,
+}
+
+pub struct Engine {
+    cmd: Sender<Cmd>,
+    out: Receiver<Out>,
+    /// Partage avec l'UI : Ctrl+C annule meme si le moteur est bloque dans un
+    /// appel HTTP (le thread ne peut pas lire le canal a ce moment-la).
+    abort: Arc<AtomicBool>,
+}
+
+impl Engine {
+    pub fn spawn(cfg: AppConfig) -> io::Result<Self> {
+        let (cmd_tx, cmd_rx) = channel::<Cmd>();
+        let (out_tx, out_rx) = channel::<Out>();
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_thread = abort.clone();
+        std::thread::spawn(move || run(cfg, cmd_rx, out_tx, abort_thread));
+        Ok(Self {
+            cmd: cmd_tx,
+            out: out_rx,
+            abort,
+        })
+    }
+
+    pub fn send(&self, line: impl Into<String>) {
+        let _ = self.cmd.send(Cmd::Line(line.into()));
+    }
+
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+    }
+
+    /// Non bloquant : la boucle de rendu ne doit jamais attendre le moteur.
+    pub fn try_recv(&self) -> Option<Out> {
+        match self.out.try_recv() {
+            Ok(out) => Some(out),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+}
+
+/// Un agent pret a tourner : outils, prompt systeme, session, permissions.
+pub struct Runtime {
+    pub agent: Agent,
+    pub provider: Arc<dyn Provider>,
+    pub registry: Arc<ToolRegistry>,
+}
+
+/// Assemble l'agent. `notify` recoit les messages de demarrage (session reprise,
+/// session non persistee) : l'appelant decide ou ils vont.
+pub fn build(cfg: &AppConfig, notify: &dyn Fn(String), approve: Option<ApproveFn>) -> Runtime {
+    let registry = Arc::new(ToolRegistry::new(default_tools()).expect("registre d'outils"));
+    let platform = detect(&cfg.cwd);
+    let provider: Arc<dyn Provider> = Arc::from(create_provider(&cfg.provider));
+    let system_prompt = build_system_prompt(PromptOptions {
+        cwd: &cfg.cwd,
+        registry: &registry,
+        platform: &platform,
+        model: &cfg.model(),
+        provider: cfg.provider.id.as_str(),
+        extra: None,
+    });
+
+    let session = open_session(cfg, notify);
+    let history: Vec<Message> = session
+        .as_ref()
+        .map(|store| store.messages())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|message| message.role() != Role::System)
+        .collect();
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut agent = Agent::new(AgentOptions {
+        provider: provider.clone(),
+        model: cfg.model(),
+        registry: registry.clone(),
+        system_prompt,
+        cwd: cfg.cwd.clone(),
+        history,
+        max_steps: cfg.max_steps,
+        context_budget: cfg.context_budget,
+        reserve_output: cfg.reserve_output,
+        max_output_tokens: cfg.max_output_tokens,
+        temperature: cfg.temperature,
+        policy: cfg.policy(),
+        approve,
+        non_interactive: false,
+        abort: abort.clone(),
+        session: session.clone(),
+        log: None,
+        max_output_chars: cfg.max_output_chars,
+    });
+    agent.set_session(session);
+    Runtime {
+        agent,
+        provider,
+        registry,
+    }
+}
+
+fn run(cfg: AppConfig, cmd: Receiver<Cmd>, out: Sender<Out>, abort: Arc<AtomicBool>) {
+    let notify = |text: String| {
+        let _ = out.send(Out::Note(text));
+    };
+    let approve = {
+        let out = out.clone();
+        Arc::new(move |request: &ApprovalRequest| -> bool {
+            let detail = short(&request.args, ARGS_PREVIEW);
+            let question = match &request.danger {
+                Some(danger) => format!("{} {detail} \u{2014} {danger}", request.tool),
+                None => format!("{} {detail}", request.tool),
+            };
+            let (reply_tx, reply_rx) = channel::<bool>();
+            if out
+                .send(Out::Approve {
+                    question,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            reply_rx.recv().unwrap_or(false)
+        }) as ApproveFn
+    };
+
+    let Runtime {
+        mut agent,
+        provider,
+        registry,
+    } = build(&cfg, &notify, Some(approve));
+    // L'UI partage le drapeau d'annulation : Ctrl+C doit couper un appel HTTP
+    // en cours, pas attendre la fin du tour.
+    agent.set_abort(abort);
+
+    let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+
+    while let Ok(command) = cmd.recv() {
+        match command {
+            Cmd::Shutdown => break,
+            Cmd::Line(line) if line.trim().is_empty() => {}
+            Cmd::Line(line) if line.trim_start().starts_with('/') => {
+                match commands::dispatch(&line, &mut agent, &cfg, &registry, provider.as_ref()) {
+                    Some(commands::Outcome::Render(text)) => {
+                        let _ = out.send(Out::Line(format!("\n{text}\n")));
+                        let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+                    }
+                    Some(commands::Outcome::Exit) => break,
+                    None => {
+                        // Une commande inconnue reste dans le transcript : un
+                        // message ephemere disparait avant qu'on ait lu quoi.
+                        let _ = out.send(Out::Line(format!(
+                            "\ncommande inconnue: {line} (voir /help)\n"
+                        )));
+                    }
+                }
+            }
+            Cmd::Line(line) => {
+                let _ = out.send(Out::Busy(true));
+                let _ = out.send(Out::Line(format!("\n\u{203A} {}\n\n", line.trim())));
+                let sink = out.clone();
+                agent.send(&line, &mut |event| forward(event, &sink));
+                let _ = out.send(Out::Busy(false));
+                let _ = out.send(Out::Status(status_line(&cfg, &agent)));
+            }
+        }
+    }
+    let _ = out.send(Out::Exit);
+}
+
+/// Traduit un evenement d'agent en ce que l'UI sait peindre.
+fn forward(event: AgentEvent, out: &Sender<Out>) -> ControlFlow<()> {
+    match event {
+        AgentEvent::Text { delta } => {
+            if out.send(Out::Text(delta)).is_err() {
+                return ControlFlow::Break(());
+            }
+        }
+        // La reflexion n'est pas peinte : elle double le texte utile et rend la
+        // selection penible. Elle reste dans la session JSONL.
+        AgentEvent::Reasoning { .. } => {}
+        AgentEvent::TurnStart { step } if step > 1 => {
+            let _ = out.send(Out::Line(format!("\n\u{00B7} etape {step}\n")));
+        }
+        AgentEvent::TurnStart { .. } => {}
+        AgentEvent::ToolRequest { call, args_ok } => {
+            let suffix = if args_ok {
+                ""
+            } else {
+                "  (arguments JSON invalides)"
+            };
+            let _ = out.send(Out::Line(format!(
+                "\n\u{25B8} {}({}){suffix}\n",
+                call.name,
+                short(&call.args_json, ARGS_PREVIEW)
+            )));
+        }
+        AgentEvent::ToolResult {
+            name,
+            ok,
+            preview,
+            ms,
+            ..
+        } => {
+            let mark = if ok { '\u{2713}' } else { '\u{2717}' };
+            let flat = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = out.send(Out::Line(format!(
+                "  {mark} {name} \u{00B7} {ms} ms \u{00B7} {flat}\n"
+            )));
+        }
+        AgentEvent::Notice { level, text } => {
+            let prefix = match level {
+                Level::Info => "\u{2139}",
+                Level::Warn => "!",
+                Level::Error => "\u{2717}",
+            };
+            let _ = out.send(Out::Line(format!("  {prefix} {text}\n")));
+        }
+        AgentEvent::Context {
+            before_tokens,
+            after_tokens,
+            dropped_segments,
+            truncated_tool_results,
+        } => {
+            let _ = out.send(Out::Line(format!(
+                "  \u{00B7} contexte {before_tokens} \u{2192} {after_tokens} tokens \
+                 ({dropped_segments} segment(s) retire(s), {truncated_tool_results} resultat(s) tronque(s))\n"
+            )));
+        }
+        AgentEvent::Usage { usage } => {
+            let _ = out.send(Out::Note(format!(
+                "{} tokens entree \u{00B7} {} sortie",
+                usage.input_tokens, usage.output_tokens
+            )));
+        }
+        AgentEvent::Done {
+            stop_reason, steps, ..
+        } => {
+            if stop_reason == StopReason::Completed {
+                let _ = out.send(Out::Line("\n".into()));
+            } else {
+                let _ = out.send(Out::Line(format!(
+                    "\n  \u{00B7} arret ({}) apres {steps} etape(s)\n",
+                    stop_reason.as_str()
+                )));
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn open_session(cfg: &AppConfig, notify: &dyn Fn(String)) -> Option<Arc<SessionStore>> {
+    if !cfg.persist {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(&cfg.session_dir);
+    if let Some(id) = &cfg.session {
+        match SessionStore::open(&cfg.session_dir, id) {
+            Ok(store) => {
+                notify(format!("session reprise : {}", store.meta.id));
+                return Some(Arc::new(store));
+            }
+            Err(error) => notify(format!(
+                "session {id} illisible ({error}), nouvelle session"
+            )),
+        }
+    }
+    let cwd = cfg.cwd.display().to_string();
+    match SessionStore::create(
+        &cfg.session_dir,
+        &cwd,
+        cfg.provider.id.as_str(),
+        &cfg.model(),
+    ) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            notify(format!("session non persistee : {error}"));
+            None
+        }
+    }
+}
+
+/// Mode non interactif : on envoie un prompt, on imprime la reponse, on sort.
+/// Les outils et l'etat de session restent visibles sur stderr, pour garder
+/// stdout propre (pipe, redirection, `| jq`).
+pub fn run_once(cfg: &AppConfig, prompt: &str) -> io::Result<()> {
+    use std::io::Write;
+
+    let notify = |text: String| eprintln!("  \u{00B7} {text}");
+    let approve = |request: &ApprovalRequest| -> bool {
+        eprintln!(
+            "  \u{2717} {} refuse (mode non interactif, utiliser --yolo pour autoriser)",
+            request.tool
+        );
+        false
+    };
+    let Runtime { mut agent, .. } = build(cfg, &notify, Some(Arc::new(approve)));
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    agent.send(prompt, &mut |event| {
+        match event {
+            AgentEvent::Text { delta } => {
+                let _ = out.write_all(delta.as_bytes());
+                let _ = out.flush();
+            }
+            AgentEvent::ToolRequest { call, .. } => {
+                let _ = out.flush();
+                eprintln!(
+                    "  \u{25B8} {}({})",
+                    call.name,
+                    short(&call.args_json, ARGS_PREVIEW)
+                );
+            }
+            AgentEvent::ToolResult {
+                name,
+                ok,
+                preview,
+                ms,
+                ..
+            } => {
+                let mark = if ok { '\u{2713}' } else { '\u{2717}' };
+                eprintln!(
+                    "  {mark} {name} \u{00B7} {ms} ms \u{00B7} {}",
+                    short(&preview, 80)
+                );
+            }
+            AgentEvent::Notice { level, text } => {
+                let prefix = match level {
+                    Level::Info => "\u{2139}",
+                    Level::Warn => "!",
+                    Level::Error => "\u{2717}",
+                };
+                eprintln!("  {prefix} {text}");
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+    Ok(())
+}
+
+pub fn status_line(cfg: &AppConfig, agent: &Agent) -> String {
+    let tokens = estimate_conversation_tokens(agent.messages());
+    let mode = agent
+        .policy()
+        .lock()
+        .map(|policy| policy.mode)
+        .unwrap_or(PermissionMode::Default);
+    format!(
+        "{} \u{00B7} {} \u{00B7} ~{tokens} tok",
+        cfg.label(),
+        mode.as_str()
+    )
+}
+
+/// Troncature sur UNE ligne : un panneau de terminal ne doit pas exploser
+/// parce qu'un outil a recu un argument de 4 Ko.
+pub fn short(text: &str, limit: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(limit.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::providers::{ProviderConfig, ProviderId};
+    use std::time::{Duration, Instant};
+
+    fn mock_config(session_dir: std::path::PathBuf) -> AppConfig {
+        AppConfig {
+            provider: ProviderConfig {
+                id: ProviderId::Mock,
+                ..Default::default()
+            },
+            cwd: std::env::temp_dir(),
+            session_dir,
+            context_budget: 30_000,
+            reserve_output: 4_096,
+            max_steps: 3,
+            max_output_tokens: None,
+            temperature: Some(0.0),
+            mode: PermissionMode::Auto,
+            session: None,
+            persist: true,
+            max_output_chars: 8_000,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("harness-engine-{tag}-{}", std::process::id()))
+    }
+
+    /// Le test qui compte : une ligne tapee traverse le moteur REEL (agent +
+    /// outils + session) et revient sous forme de texte.
+    #[test]
+    fn un_tour_traverse_le_moteur_et_revient_en_texte() {
+        let dir = temp_dir("tour");
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+
+        engine.send("bonjour");
+        let mut text = String::new();
+        let mut idle = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            while let Some(out) = engine.try_recv() {
+                match out {
+                    Out::Text(delta) => text.push_str(&delta),
+                    Out::Busy(busy) => idle = !busy,
+                    _ => {}
+                }
+            }
+            if idle && !text.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.shutdown();
+
+        assert!(
+            text.contains("(mock) provider pret"),
+            "texte recu: {text:?}"
+        );
+        let files = std::fs::read_dir(dir.join("sessions"))
+            .expect("dossier de sessions")
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(files, 1, "une session doit exister sur disque");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn une_commande_garde_le_moteur_hors_du_modele() {
+        let dir = temp_dir("cmd");
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        engine.send("/help");
+        let mut seen = String::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && !seen.contains("/compact") {
+            if let Some(Out::Line(line)) = engine.try_recv() {
+                seen.push_str(&line);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.shutdown();
+        assert!(seen.contains("/compact"), "aide recue: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn une_commande_en_erreur_le_dit_dans_le_transcript() {
+        let dir = temp_dir("nope");
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::spawn(mock_config(dir.join("sessions"))).expect("moteur");
+        engine.send("/mode bancal");
+        let mut seen = String::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && seen.is_empty() {
+            if let Some(Out::Line(line)) = engine.try_recv() {
+                seen.push_str(&line);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.shutdown();
+        assert!(seen.contains("bancal"), "retour: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_aplatit_et_borne() {
+        assert_eq!(short("a  b\nc", 40), "a b c");
+        assert_eq!(short("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(short("abcd", 4), "abcd");
+    }
+}

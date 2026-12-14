@@ -3,3 +3,5 @@ node_modules/
 .harness/
 .tmpcheck/
 *.log
+# Artefacts de compilation Rust (le binaire se reconstruit avec `cargo build`).
+rust/target/

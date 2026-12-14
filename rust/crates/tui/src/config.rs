@@ -1,0 +1,149 @@
+//! La configuration, lue une fois au demarrage (meme contrat que `src/config.ts`).
+//!
+//! Regle : tout se regle par variable d'environnement, rien par un fichier de
+//! config a parser. Un harness qu'on peut lancer en trois mots n'a pas besoin
+//! d'un format de plus.
+
+use harness::permissions::{PermissionMode, Policy};
+use harness_core::providers::{ProviderConfig, ProviderId};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub struct AppConfig {
+    pub provider: ProviderConfig,
+    pub cwd: PathBuf,
+    pub session_dir: PathBuf,
+    /// Plafond TOTAL : contexte envoye + sortie. Doit rester sous `num_ctx`.
+    pub context_budget: u64,
+    pub reserve_output: u64,
+    pub max_steps: usize,
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub mode: PermissionMode,
+    pub session: Option<String>,
+    /// false = aucune ecriture de session (`--no-session`).
+    pub persist: bool,
+    pub max_output_chars: usize,
+}
+
+fn env_string(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn env_number(name: &str, fallback: u64) -> u64 {
+    match env_string(name).and_then(|v| v.parse::<u64>().ok()) {
+        Some(value) if value > 0 => value,
+        _ => fallback,
+    }
+}
+
+fn env_flag(name: &str) -> Option<bool> {
+    env_string(name).map(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+impl AppConfig {
+    pub fn from_env() -> Self {
+        let id = env_string("HARNESS_PROVIDER")
+            .and_then(|value| ProviderId::parse(&value))
+            .unwrap_or(ProviderId::Ollama);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let model = env_string("HARNESS_MODEL").or_else(|| match id {
+            ProviderId::Ollama => env_string("OLLAMA_MODEL"),
+            ProviderId::OpenAI => env_string("OPENAI_MODEL"),
+            ProviderId::Mock => None,
+        });
+        let base_url = match id {
+            ProviderId::Ollama => env_string("OLLAMA_BASE_URL"),
+            ProviderId::OpenAI => env_string("OPENAI_BASE_URL"),
+            ProviderId::Mock => None,
+        };
+
+        let provider = ProviderConfig {
+            id,
+            model,
+            base_url,
+            api_key: env_string("OPENAI_API_KEY"),
+            temperature: Some(0.2),
+            think: env_flag("HARNESS_THINK"),
+            num_ctx: env_string("OLLAMA_CONTEXT_LENGTH").and_then(|v| v.parse().ok()),
+        };
+
+        let session_dir = env_string("HARNESS_SESSION_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.join(".harness").join("sessions"));
+
+        Self {
+            provider,
+            cwd,
+            session_dir,
+            context_budget: env_number("HARNESS_CONTEXT_BUDGET", 30_000),
+            reserve_output: env_number("HARNESS_RESERVE_OUTPUT", 4_096),
+            max_steps: env_number("HARNESS_MAX_STEPS", 20) as usize,
+            max_output_tokens: env_string("HARNESS_MAX_OUTPUT_TOKENS").and_then(|v| v.parse().ok()),
+            temperature: Some(0.2),
+            mode: env_string("HARNESS_MODE")
+                .and_then(|value| PermissionMode::parse(&value))
+                .unwrap_or(PermissionMode::Accept),
+            session: env_string("HARNESS_SESSION"),
+            persist: true,
+            max_output_chars: env_number("HARNESS_MAX_OUTPUT_CHARS", 30_000) as usize,
+        }
+    }
+
+    pub fn model(&self) -> String {
+        self.provider
+            .model
+            .clone()
+            .unwrap_or_else(|| self.provider.id.default_model().to_string())
+    }
+
+    /// La politique vit dans un `Arc<Mutex<..>>` : `/mode` la change a chaud et
+    /// l'agent la relit a chaque appel d'outil.
+    pub fn policy(&self) -> Arc<Mutex<Policy>> {
+        Arc::new(Mutex::new(Policy::new(self.mode)))
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.provider.id.as_str(), self.model())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_label_du_provider_suit_la_config() {
+        let cfg = AppConfig {
+            provider: ProviderConfig {
+                id: ProviderId::Mock,
+                model: None,
+                ..Default::default()
+            },
+            cwd: PathBuf::from("."),
+            session_dir: PathBuf::from(".harness/sessions"),
+            context_budget: 30_000,
+            reserve_output: 4_096,
+            max_steps: 20,
+            max_output_tokens: None,
+            temperature: Some(0.2),
+            mode: PermissionMode::Auto,
+            session: None,
+            persist: true,
+            max_output_chars: 30_000,
+        };
+        assert_eq!(cfg.label(), "mock/mock-1");
+        assert!(matches!(
+            *cfg.policy().lock().expect("policy"),
+            Policy { .. }
+        ));
+    }
+}
